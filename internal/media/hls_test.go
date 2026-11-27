@@ -78,11 +78,15 @@ func TestFFmpegHLSArgsUseCMAFSegments(t *testing.T) {
 }
 
 func TestFFmpegHLSArgsTranscodesHEVCCompatibilityOutput(t *testing.T) {
-	joined := strings.Join(ffmpegHLSArgs("https://media.invalid/video", "", "", "/tmp/hls", true), " ")
-	for _, required := range []string{"scale=720:576:force_original_aspect_ratio=decrease:force_divisible_by=2", "-pix_fmt yuv420p", "-c:v mpeg4", "-tag:v mp4v", "-f hls", "-hls_segment_type fmp4"} {
+	args := ffmpegHLSArgs("https://media.invalid/video", "", "", "/tmp/hls", true)
+	joined := strings.Join(args, " ")
+	for _, required := range []string{"-hwaccel auto", "scale=720:576:force_original_aspect_ratio=decrease:force_divisible_by=2", "-pix_fmt yuv420p", "-c:v mpeg4", "-tag:v mp4v", "-f hls", "-hls_segment_type fmp4"} {
 		if !strings.Contains(joined, required) {
 			t.Fatalf("transcode args missing %q: %s", required, joined)
 		}
+	}
+	if strings.Index(joined, "-hwaccel auto") > strings.Index(joined, "-i https://media.invalid/video") {
+		t.Fatalf("hardware acceleration must be selected before the video input: %s", joined)
 	}
 }
 
