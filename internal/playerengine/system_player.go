@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"strconv"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -25,6 +26,7 @@ type systemVideo interface {
 type pipWindow interface {
 	Close()
 	Invalidate()
+	Minimize()
 	OnClosed(func()) func()
 	Show()
 }
@@ -50,12 +52,55 @@ type systemPlayer struct {
 }
 
 const (
-	pipFrameWakeInterval = 250 * time.Millisecond
-	pipWindowWidth       = 400
-	pipWindowHeight      = 225
-	pipWindowMinWidth    = 240
-	pipWindowMinHeight   = 160
+	pipFrameWakeInterval    = 250 * time.Millisecond
+	pipWindowTargetLongEdge = 480
+	pipWindowMinWidth       = 240
+	pipWindowMinHeight      = 160
+	pipWindowMaxWidth       = 720
+	pipWindowMaxHeight      = 960
 )
+
+type pipWindowSize struct {
+	width, height int
+}
+
+func pipWindowSizeForFrame(width, height int) pipWindowSize {
+	if width <= 0 || height <= 0 {
+		return pipWindowSize{width: pipWindowTargetLongEdge, height: pipWindowTargetLongEdge * 9 / 16}
+	}
+
+	longEdge := math.Max(float64(width), float64(height))
+	scale := float64(pipWindowTargetLongEdge) / longEdge
+	scale = math.Max(scale, float64(pipWindowMinWidth)/float64(width))
+	scale = math.Max(scale, float64(pipWindowMinHeight)/float64(height))
+	scale = math.Min(scale, float64(pipWindowMaxWidth)/float64(width))
+	scale = math.Min(scale, float64(pipWindowMaxHeight)/float64(height))
+	return pipWindowSize{
+		width:  min(pipWindowMaxWidth, max(pipWindowMinWidth, int(math.Round(float64(width)*scale)))),
+		height: min(pipWindowMaxHeight, max(pipWindowMinHeight, int(math.Round(float64(height)*scale)))),
+	}
+}
+
+func pipWindowStateKey(width, height int) string {
+	if width <= 0 || height <= 0 {
+		width, height = 16, 9
+	}
+	return "pip-" + strconv.FormatFloat(float64(width)/float64(height), 'f', 2, 64)
+}
+
+func pipWindowOptions(size pipWindowSize, stateKey string) mygo.WindowOptions {
+	return mygo.WindowOptions{
+		Title: "myguo · 画中画", Width: size.width, Height: size.height,
+		StateKey: stateKey,
+		MinWidth: pipWindowMinWidth, MinHeight: pipWindowMinHeight,
+		MaxWidth: pipWindowMaxWidth, MaxHeight: pipWindowMaxHeight,
+		AlwaysOnTop: true, DisableMaximize: true,
+		TitleBarStyle: mygo.TitleBarHidden, HideWindowButtons: true,
+		BackgroundColor: "#000000", Hidden: true,
+	}
+}
+
+func pipWindowMenu() *mygo.Menu { return mygo.NewMenu(nil) }
 
 func newSystemPlayer(open func(string) (systemVideo, error), dispatch func(func())) *systemPlayer {
 	return &systemPlayer{open: open, dispatch: dispatch, after: time.AfterFunc, rate: 1, volume: 1}
@@ -184,19 +229,38 @@ func (p *systemPlayer) togglePiPPlayback() {
 	}
 }
 
-func renderPiPControls(c *ui.Context, playing bool, togglePlayback, returnToMain func()) {
+func renderPiPSurface(c *ui.Context, playing bool, togglePlayback func()) {
+	label := "播放画面，切换暂停或继续"
+	if playing {
+		label = "播放画面，点击暂停"
+	}
+	ui.ButtonBase(c.Key("pip-video-toggle")).Absolute().Fill().Label(label).
+		Description("点击视频画面可暂停或继续播放").Background(ui.Transparent).
+		OnClick(togglePlayback)
+}
+
+func renderPiPDragHandle(c *ui.Context) {
+	ui.Row(c.Key("pip-drag-handle")).Absolute().Left(10).Top(8).Height(52).
+		Padding(8, 14).AlignItems(ui.Center).Radius(999).
+		Background(ui.RGBA(18, 18, 18, .75)).DragWindow().
+		Label("拖动画中画窗口").Children(func() { ui.Text(c, "画中画") })
+}
+
+func renderPiPControls(c *ui.Context, playing bool, togglePlayback, minimize, returnToMain func()) {
 	playbackLabel := "继续播放"
 	playbackGlyph := "▶"
 	if playing {
 		playbackLabel = "暂停播放"
 		playbackGlyph = "Ⅱ"
 	}
-	ui.Row(c.Key("pip-controls")).Absolute().Right(12).Bottom(12).Gap(6).
-		Padding(5).Radius(999).Background(ui.RGBA(18, 18, 18, .92)).Children(func() {
+	ui.Row(c.Key("pip-controls")).Absolute().Right(10).Bottom(8).Gap(6).
+		Padding(4).Radius(999).Background(ui.RGBA(18, 18, 18, .92)).Children(func() {
 		ui.Button(c, playbackGlyph).Label(playbackLabel).Tooltip(playbackLabel).
-			Size(40, 36).Radius(999).OnClick(togglePlayback)
+			Size(48, 44).Radius(999).OnClick(togglePlayback)
+		ui.Button(c, "−").Label("最小化画中画").Tooltip("最小化画中画").
+			Size(48, 44).Radius(999).OnClick(minimize)
 		ui.Button(c, "×").Label("返回主窗口").Tooltip("返回主窗口").
-			Size(40, 36).Radius(999).OnClick(returnToMain)
+			Size(48, 44).Radius(999).OnClick(returnToMain)
 	})
 }
 
@@ -249,24 +313,31 @@ func (p *systemPlayer) TogglePictureInPicture(ctx context.Context) (err error) {
 		// There is no public system PiP API; a resizable, always-on-top native
 		// window hosts the same player, preserving its source and clock.
 		origin := mygo.FocusedWindow()
-		win := mygo.NewWindow(mygo.WindowOptions{
-			Title: "myguo · 画中画", Width: pipWindowWidth, Height: pipWindowHeight,
-			MinWidth: pipWindowMinWidth, MinHeight: pipWindowMinHeight, AlwaysOnTop: true,
-			SkipTaskbar: true, DisableMinimize: true, DisableMaximize: true,
-			BackgroundColor: "#000000", Hidden: true,
-			Content: ui.View(func(c *ui.Context) {
-				ui.Box(c).Fill().Background(ui.RGB(0, 0, 0)).Children(func() {
-					if p.video != nil && !p.closed {
-						ui.Video(c.Key("pip-video"), p.video.player()).Fill().Fit(ui.Contain)
-						renderPiPControls(c, p.video.snapshot().Playing, p.togglePiPPlayback, func() {
-							if p.pip != nil {
-								p.pip.Close()
-							}
-						})
-					}
-				})
-			}),
+		status := p.video.snapshot()
+		size := pipWindowSizeForFrame(status.Width, status.Height)
+		options := pipWindowOptions(size, pipWindowStateKey(status.Width, status.Height))
+		options.Content = ui.View(func(c *ui.Context) {
+			ui.Box(c).Fill().Background(ui.RGB(0, 0, 0)).Children(func() {
+				if p.video != nil && !p.closed {
+					ui.Video(c.Key("pip-video"), p.video.player()).Fill().Fit(ui.Contain)
+					renderPiPSurface(c, p.video.snapshot().Playing, p.togglePiPPlayback)
+					renderPiPDragHandle(c)
+					renderPiPControls(c, p.video.snapshot().Playing, p.togglePiPPlayback, func() {
+						if p.pip != nil {
+							p.pip.Minimize()
+						}
+					}, func() {
+						if p.pip != nil {
+							p.pip.Close()
+						}
+					})
+				}
+			})
 		})
+		win := mygo.NewWindow(options)
+		// SetMenu(nil) restores the app menu in MyGo. An explicit empty menu
+		// gives this Windows window no menu bar while leaving other windows alone.
+		win.SetMenu(pipWindowMenu())
 		p.pip = win
 		win.OnClosed(func() {
 			if p.pip == win {

@@ -48,11 +48,11 @@ func TestProgressUploadPayloadUsesProtocolUnits(t *testing.T) {
 	}
 }
 
-func TestFavoriteMutationPayloadMarksShelfItem(t *testing.T) {
+func TestFavoriteMutationPayloadUsesShelfRowSchema(t *testing.T) {
 	for _, tc := range []struct {
 		added bool
-		want  bool
-	}{{added: true, want: false}, {added: false, want: true}} {
+		want  int64
+	}{{added: true, want: 0}, {added: false, want: 1}} {
 		payload := favoriteMutationPayload("710000000000001", tc.added)
 		items, ok := payload["update_bookshelf_video_list"].([]any)
 		if !ok || len(items) != 1 {
@@ -62,11 +62,26 @@ func TestFavoriteMutationPayloadMarksShelfItem(t *testing.T) {
 		if !ok {
 			t.Fatalf("expected shelf object, got %T", items[0])
 		}
-		if got := item["is_cancelled"]; got != tc.want {
-			t.Fatalf("is_cancelled = %#v, want %#v", got, tc.want)
+		if got := item["book_id"]; got != "710000000000001" {
+			t.Fatalf("book_id = %#v", got)
 		}
-		if got := payload["book_type"]; got != favoriteBookType {
+		if got := item["video_shelf_operate_type"]; got != tc.want {
+			t.Fatalf("video_shelf_operate_type = %#v, want %d", got, tc.want)
+		}
+		if _, ok := item["modify_time"].(int64); !ok {
+			t.Fatalf("modify_time = %#v, want int64 milliseconds", item["modify_time"])
+		}
+		if got := item["book_type"]; got != favoriteBookType {
 			t.Fatalf("book_type = %#v, want %d", got, favoriteBookType)
+		}
+		if extra, ok := payload["shark_extra"]; !ok || extra != nil {
+			t.Fatalf("shark_extra = %#v, want null", payload["shark_extra"])
+		}
+		if _, ok := payload["book_id"]; ok {
+			t.Fatal("book_id belongs in update_bookshelf_video_list, not the outer payload")
+		}
+		if _, ok := item["is_cancelled"]; ok {
+			t.Fatal("shelf item unexpectedly contains is_cancelled")
 		}
 		if _, err := json.Marshal(payload); err != nil {
 			t.Fatalf("marshal favorite payload: %v", err)

@@ -141,6 +141,12 @@ func FavoriteMutationPayload(seriesID string, added bool) map[string]any {
 	if _, err := contentInt(seriesID); err != nil {
 		return nil
 	}
+	operationType := int64(0)
+	if !added {
+		operationType = 1
+	}
+	// The update endpoint validates book metadata and the operation together
+	// inside each shelf row; keeping those fields at the payload root is rejected.
 	return map[string]any{
 		"is_cancelled": false,
 		"shark_param": map[string]any{
@@ -150,11 +156,12 @@ func FavoriteMutationPayload(seriesID string, added bool) map[string]any {
 			"is_active_behavior": "true",
 			"inactive_type":      "0",
 		},
-		"book_id":     seriesID,
-		"book_type":   favoriteBookType,
-		"modify_time": time.Now().UnixMilli(),
+		"shark_extra": nil,
 		"update_bookshelf_video_list": []any{map[string]any{
-			"is_cancelled": !added,
+			"book_id":                  seriesID,
+			"book_type":                favoriteBookType,
+			"modify_time":              time.Now().UnixMilli(),
+			"video_shelf_operate_type": operationType,
 		}},
 	}
 }

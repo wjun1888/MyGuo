@@ -562,6 +562,86 @@ func TestFavoritePendingOperationFlushesBeforeRemoteShelfSync(t *testing.T) {
 	}
 }
 
+func TestFavoriteUploadFailureDoesNotBlockCloudPullAndRemainsRetryable(t *testing.T) {
+	const pendingID = "710000000000001"
+	const cloudID = "710000000000002"
+	var updateCalls atomic.Int32
+	var shelfCalls atomic.Int32
+	service, store := newSyncTestService(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "bookshelf/video/update/v"):
+			if updateCalls.Add(1) == 1 {
+				writeJSON(w, map[string]any{"code": 100103, "message": "PARAM_INVALID"})
+				return
+			}
+			writeJSON(w, map[string]any{"code": 0})
+		case strings.HasSuffix(r.URL.Path, "bookshelf/video/list/v"):
+			call := shelfCalls.Add(1)
+			items := []map[string]any{{"series_id": cloudID, "modify_time": time.Now().UnixMilli()}}
+			if call > 1 {
+				items = append(items, map[string]any{"series_id": pendingID, "modify_time": time.Now().UnixMilli()})
+			}
+			writeJSON(w, map[string]any{"code": 0, "data": map[string]any{"video_shelf_info": items}})
+		default:
+			t.Errorf("unexpected request path %q", r.URL.Path)
+			writeJSON(w, map[string]any{"code": 0})
+		}
+	}))
+	for _, item := range []FavoriteItem{
+		{SeriesID: pendingID, Title: "Pending", CoverURL: "https://media.invalid/pending.jpg"},
+		{SeriesID: cloudID, Title: "Cloud", CoverURL: "https://media.invalid/cloud.jpg"},
+		{SeriesID: "710000000000003", Title: "Local only", CoverURL: "https://media.invalid/local.jpg"},
+	} {
+		if _, err := store.ToggleFavorite(item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.QueueFavoriteOp(pendingID, true); err != nil {
+		t.Fatal(err)
+	}
+	service.favMu.Lock()
+	service.favMutationAt = time.Now().Add(-remoteSnapshotSettleDelay - time.Second)
+	service.favMu.Unlock()
+
+	if err := service.syncRemoteFavorites(context.Background(), service.currentFavoriteGeneration()); err != nil {
+		t.Fatalf("syncRemoteFavorites() after pending code 100103 = %v; cloud pull should still succeed", err)
+	}
+	if got := shelfCalls.Load(); got != 1 {
+		t.Fatalf("cloud shelf calls after failed upload = %d, want 1", got)
+	}
+	items, err := store.GetFavorites()
+	gotFavorites := map[string]bool{}
+	for _, item := range items {
+		gotFavorites[item.SeriesID] = true
+	}
+	if err != nil || len(items) != 2 || !gotFavorites[cloudID] || !gotFavorites[pendingID] || gotFavorites["710000000000003"] {
+		t.Fatalf("favorites after cloud pull = %#v, %v; want cloud favorite applied, failed pending add preserved, and unrelated local-only favorite reconciled", items, err)
+	}
+	ops, err := store.PendingFavoriteOps(10, service.currentSyncSession().scope)
+	if err != nil || len(ops) != 1 || ops[0].SeriesID != pendingID {
+		t.Fatalf("failed pending operation = %#v, %v; want retained for retry", ops, err)
+	}
+
+	if err := service.syncRemoteFavorites(context.Background(), service.currentFavoriteGeneration()); err != nil {
+		t.Fatalf("syncRemoteFavorites() retry = %v", err)
+	}
+	ops, err = store.PendingFavoriteOps(10, service.currentSyncSession().scope)
+	if err != nil || len(ops) != 0 {
+		t.Fatalf("pending operation after successful retry = %#v, %v; want queue drained", ops, err)
+	}
+	items, err = store.GetFavorites()
+	gotFavorites = map[string]bool{}
+	for _, item := range items {
+		gotFavorites[item.SeriesID] = true
+	}
+	if err != nil || len(items) != 2 || !gotFavorites[cloudID] || !gotFavorites[pendingID] {
+		t.Fatalf("favorites after successful retry = %#v, %v; want both cloud favorites", items, err)
+	}
+	if updateCalls.Load() != 2 || shelfCalls.Load() != 2 {
+		t.Fatalf("update/shelf calls = %d/%d; want failed+successful update and two pulls", updateCalls.Load(), shelfCalls.Load())
+	}
+}
+
 func TestStartFavoriteSyncFetchesAuthenticatedShelf(t *testing.T) {
 	log := &requestLog{}
 	service, _ := newSyncTestService(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

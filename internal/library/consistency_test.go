@@ -217,11 +217,15 @@ func TestLocalFavoriteToggleDoesNotWaitForNetworkAndLatestIntentIsSent(t *testin
 	var unblock sync.Once
 	defer unblock.Do(func() { close(release) })
 	var once sync.Once
-	var cancelled []bool
+	var operations []float64
 	service, store := newSyncTestService(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
-		row := decodeGZIP(t, raw)["update_bookshelf_video_list"].([]any)[0].(map[string]any)
-		cancelled = append(cancelled, row["is_cancelled"].(bool))
+		payload := decodeGZIP(t, raw)
+		if payload["is_cancelled"] != false {
+			t.Fatalf("outer is_cancelled = %#v", payload["is_cancelled"])
+		}
+		row := payload["update_bookshelf_video_list"].([]any)[0].(map[string]any)
+		operations = append(operations, row["video_shelf_operate_type"].(float64))
 		once.Do(func() { close(started); <-release })
 		writeJSON(w, map[string]any{"code": 0})
 	}))
@@ -253,8 +257,8 @@ func TestLocalFavoriteToggleDoesNotWaitForNetworkAndLatestIntentIsSent(t *testin
 		t.Fatal(err)
 	}
 	service.WaitForBackgroundSync()
-	if !reflect.DeepEqual(cancelled, []bool{false, true}) {
-		t.Fatalf("latest favorite intent was not sent: %v", cancelled)
+	if !reflect.DeepEqual(operations, []float64{0, 1}) {
+		t.Fatalf("latest favorite intent was not sent: %v", operations)
 	}
 	if store.IsFavorite(id) {
 		t.Fatal("cancelled favorite returned locally")

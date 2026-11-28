@@ -3,6 +3,7 @@ package playerengine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"sync"
 	"testing"
@@ -24,6 +25,7 @@ type fakePiPWindow struct{ invalidations int }
 
 func (w *fakePiPWindow) Close()                 {}
 func (w *fakePiPWindow) Invalidate()            { w.invalidations++ }
+func (w *fakePiPWindow) Minimize()              {}
 func (w *fakePiPWindow) OnClosed(func()) func() { return func() {} }
 func (w *fakePiPWindow) Show()                  {}
 
@@ -256,16 +258,17 @@ func TestSystemPiPButtonsReportUserIntentWithoutWaitingForAPoll(t *testing.T) {
 	}
 }
 
-func TestPiPControlsStayCompactAndExposePlaybackActions(t *testing.T) {
+func TestPiPControlsExposeLargeAccessibleActions(t *testing.T) {
 	playing := false
 	playbackToggles := 0
+	minimized := 0
 	returnedToMain := 0
 	view := func(c *ui.Context) {
 		ui.Box(c).Fill().Background(ui.RGB(0, 0, 0)).Children(func() {
 			renderPiPControls(c, playing, func() {
 				playing = !playing
 				playbackToggles++
-			}, func() { returnedToMain++ })
+			}, func() { minimized++ }, func() { returnedToMain++ })
 		})
 	}
 	tt := ui.NewTester(view, pipWindowMinWidth, pipWindowMinHeight)
@@ -278,6 +281,13 @@ func TestPiPControlsStayCompactAndExposePlaybackActions(t *testing.T) {
 	if !ok {
 		t.Fatal("PiP is missing its accessible return action")
 	}
+	_, ok = tt.Find("最小化画中画")
+	if !ok {
+		t.Fatal("PiP is missing its accessible minimize action")
+	}
+	if play.W < 48 || play.H < 44 {
+		t.Fatalf("play hit target is too small: %+v", play)
+	}
 	if play.X < 0 || play.Y < 0 || play.X+play.W > pipWindowMinWidth || play.Y+play.H > pipWindowMinHeight {
 		t.Fatalf("play control is outside the minimum PiP window: %+v", play)
 	}
@@ -286,6 +296,12 @@ func TestPiPControlsStayCompactAndExposePlaybackActions(t *testing.T) {
 	}
 	if back.X < play.X+play.W {
 		t.Fatalf("controls overlap: play=%+v return=%+v", play, back)
+	}
+	if err := tt.Click("最小化画中画"); err != nil {
+		t.Fatal(err)
+	}
+	if minimized != 1 {
+		t.Fatal("minimize action did not activate")
 	}
 	if err := tt.Click("继续播放"); err != nil {
 		t.Fatal(err)
@@ -302,5 +318,142 @@ func TestPiPControlsStayCompactAndExposePlaybackActions(t *testing.T) {
 	}
 	if returnedToMain != 1 {
 		t.Fatal("return action did not activate")
+	}
+}
+
+func TestPiPSurfaceTogglesPlaybackWithoutStealingControlClicks(t *testing.T) {
+	playing := true
+	toggles, minimizeClicks, returnClicks := 0, 0, 0
+	view := func(c *ui.Context) {
+		ui.Box(c).Fill().Background(ui.RGB(0, 0, 0)).Children(func() {
+			renderPiPSurface(c, playing, func() {
+				playing = !playing
+				toggles++
+			})
+			renderPiPDragHandle(c)
+			renderPiPControls(c, playing, func() {
+				playing = !playing
+				toggles++
+			}, func() { minimizeClicks++ }, func() { returnClicks++ })
+		})
+	}
+	tt := ui.NewTester(view, 400, 225)
+	if _, ok := tt.Find("播放画面，点击暂停"); !ok {
+		t.Fatal("playing video surface is missing its accessible pause label")
+	}
+	handle, ok := tt.Find("拖动画中画窗口")
+	if !ok || handle.W <= 0 || handle.H < 44 {
+		t.Fatalf("PiP is missing a usable custom titlebar drag handle: %+v", handle)
+	}
+	surface, _ := tt.Find("播放画面，点击暂停")
+	tt.ClickAt(surface.X+surface.W/2, surface.Y+surface.H/2)
+	if playing || toggles != 1 {
+		t.Fatal("surface click did not toggle the current playback state")
+	}
+	minimize, _ := tt.Find("最小化画中画")
+	tt.ClickAt(minimize.X+minimize.W/2, minimize.Y+minimize.H/2)
+	back, _ := tt.Find("返回主窗口")
+	tt.ClickAt(back.X+back.W/2, back.Y+back.H/2)
+	if toggles != 1 || minimizeClicks != 1 || returnClicks != 1 {
+		t.Fatalf("surface click layer stole control events: toggle=%d minimize=%d return=%d", toggles, minimizeClicks, returnClicks)
+	}
+}
+
+func TestPiPDragHandleDoesNotOverlapControlsAtSmallSizes(t *testing.T) {
+	for _, size := range []struct{ width, height int }{{240, 160}, {270, 480}} {
+		t.Run(fmt.Sprintf("%dx%d", size.width, size.height), func(t *testing.T) {
+			view := func(c *ui.Context) {
+				ui.Box(c).Fill().Background(ui.RGB(0, 0, 0)).Children(func() {
+					renderPiPSurface(c, true, func() {})
+					renderPiPDragHandle(c)
+					renderPiPControls(c, true, func() {}, func() {}, func() {})
+				})
+			}
+			tt := ui.NewTester(view, size.width, size.height)
+			handle, ok := tt.Find("拖动画中画窗口")
+			if !ok {
+				t.Fatal("missing drag handle")
+			}
+			for _, label := range []string{"暂停播放", "最小化画中画", "返回主窗口"} {
+				control, ok := tt.Find(label)
+				if !ok {
+					t.Fatalf("missing control %q", label)
+				}
+				overlaps := handle.X < control.X+control.W && handle.X+handle.W > control.X &&
+					handle.Y < control.Y+control.H && handle.Y+handle.H > control.Y
+				if overlaps {
+					t.Errorf("drag handle overlaps %q at %dx%d: handle=%+v control=%+v", label, size.width, size.height, handle, control)
+				}
+			}
+		})
+	}
+}
+
+func TestPiPWindowSizeFollowsVideoAspectWithinBounds(t *testing.T) {
+	tests := []struct {
+		name          string
+		width, height int
+		want          pipWindowSize
+	}{
+		{name: "landscape", width: 1920, height: 1080, want: pipWindowSize{480, 270}},
+		{name: "portrait", width: 1080, height: 1920, want: pipWindowSize{270, 480}},
+		{name: "unknown defaults landscape", want: pipWindowSize{480, 270}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := pipWindowSizeForFrame(tt.width, tt.height)
+			if got != tt.want {
+				t.Fatalf("pipWindowSizeForFrame(%d, %d) = %+v, want %+v", tt.width, tt.height, got, tt.want)
+			}
+			if got.width < pipWindowMinWidth || got.width > pipWindowMaxWidth || got.height < pipWindowMinHeight || got.height > pipWindowMaxHeight {
+				t.Fatalf("size outside bounds: %+v", got)
+			}
+		})
+	}
+	for _, size := range []pipWindowSize{
+		pipWindowSizeForFrame(1, 10000), pipWindowSizeForFrame(10000, 1), pipWindowSizeForFrame(8000, 4000),
+	} {
+		if size.width < pipWindowMinWidth || size.width > pipWindowMaxWidth || size.height < pipWindowMinHeight || size.height > pipWindowMaxHeight {
+			t.Fatalf("extreme frame produced out-of-range PiP size: %+v", size)
+		}
+	}
+}
+
+func TestPiPWindowStateTracksAspectAcrossReopens(t *testing.T) {
+	landscape := pipWindowStateKey(1920, 1080)
+	if landscape != pipWindowStateKey(1280, 720) {
+		t.Fatalf("equivalent landscape ratios have different state keys: %q and %q", landscape, pipWindowStateKey(1280, 720))
+	}
+	if landscape == pipWindowStateKey(1080, 1920) {
+		t.Fatal("portrait and landscape windows would reuse stale resized bounds")
+	}
+	if got, want := pipWindowStateKey(0, 0), pipWindowStateKey(16, 9); got != want {
+		t.Fatalf("unknown dimensions state key = %q, want default %q", got, want)
+	}
+}
+
+func TestPiPWindowOptionsHideChromeAndRemainMinimizable(t *testing.T) {
+	opts := pipWindowOptions(pipWindowSize{width: 270, height: 480}, "pip-0.56")
+	if opts.Width != 270 || opts.Height != 480 {
+		t.Fatalf("window size = %dx%d, want portrait dimensions", opts.Width, opts.Height)
+	}
+	if opts.StateKey != "pip-0.56" {
+		t.Fatalf("window state key = %q", opts.StateKey)
+	}
+	if opts.TitleBarStyle != "hidden" || !opts.HideWindowButtons {
+		t.Fatalf("native title bar controls were not hidden: %+v", opts)
+	}
+	if opts.SkipTaskbar || opts.DisableMinimize {
+		t.Fatalf("minimized PiP would not have a taskbar recovery path: %+v", opts)
+	}
+	if opts.MinWidth != pipWindowMinWidth || opts.MinHeight != pipWindowMinHeight || opts.MaxWidth != pipWindowMaxWidth || opts.MaxHeight != pipWindowMaxHeight {
+		t.Fatalf("unexpected resize bounds: %+v", opts)
+	}
+}
+
+func TestPiPWindowMenuOverridesApplicationMenu(t *testing.T) {
+	menu := pipWindowMenu()
+	if menu == nil || len(menu.Items()) != 0 {
+		t.Fatalf("PiP menu must be an explicit empty menu, got %#v", menu)
 	}
 }

@@ -77,6 +77,57 @@ func TestHistoryUploadQueueKeepsMultipleEpisodesOfOneSeries(t *testing.T) {
 	}
 }
 
+func TestReconcileFavoriteBatchPreservesScopedPendingIntents(t *testing.T) {
+	s := newQueueStore(t)
+	const addID = "710000000000001"
+	const removeID = "710000000000002"
+	const otherOwnerID = "710000000000003"
+	const cloudID = "710000000000004"
+	for _, item := range []FavoriteItem{
+		{SeriesID: addID, Title: "Local pending add", CoverURL: "local-add"},
+		{SeriesID: removeID, Title: "Local pending remove", CoverURL: "local-remove"},
+		{SeriesID: otherOwnerID, Title: "Other owner pending remove", CoverURL: "other-owner"},
+	} {
+		if _, err := s.ToggleFavorite(item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.QueueFavoriteOp(addID, true, "A"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.QueueFavoriteOp(removeID, false, "A"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.QueueFavoriteOp(otherOwnerID, false, "B"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReconcileFavoriteBatch([]FavoriteItem{
+		{SeriesID: removeID, Title: "Cloud still has removed item"},
+		{SeriesID: cloudID, Title: "Cloud item"},
+		{SeriesID: otherOwnerID, Title: "Cloud item for other owner"},
+	}, "A"); err != nil {
+		t.Fatal(err)
+	}
+
+	items, err := s.GetFavorites()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[string]FavoriteItem, len(items))
+	for _, item := range items {
+		got[item.SeriesID] = item
+	}
+	if len(got) != 3 || got[addID].Title != "Local pending add" || got[cloudID].Title != "Cloud item" || got[otherOwnerID].Title != "Cloud item for other owner" {
+		t.Fatalf("reconciled favorites = %#v; pending add and unrelated cloud items must survive", got)
+	}
+	if _, ok := got[removeID]; ok {
+		t.Fatalf("pending removal was undone by cloud snapshot: %#v", got)
+	}
+	if pending, err := s.PendingFavoriteOps(10, "A"); err != nil || len(pending) != 2 {
+		t.Fatalf("account A pending intents = %#v, %v; reconciliation must not acknowledge them", pending, err)
+	}
+}
+
 func TestFavoriteAckDoesNotCrossOwnersOrReinsertedIntent(t *testing.T) {
 	s := newQueueStore(t)
 	const id = "710000000000001"

@@ -1736,6 +1736,94 @@ func (s *Store) ReplaceFavoriteBatch(items []FavoriteItem) error {
 	return tx.Commit()
 }
 
+// ReconcileFavoriteBatch applies an authoritative cloud shelf while preserving
+// local intent that is still queued for the active account. Pending additions
+// retain their current local metadata; pending removals stay removed even if
+// the cloud snapshot still contains them.
+func (s *Store) ReconcileFavoriteBatch(items []FavoriteItem, scopes ...string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	scope := s.syncScopeLocked(scopes)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	desired := make(map[string]FavoriteItem, len(items))
+	for _, item := range items {
+		if item.SeriesID != "" {
+			desired[item.SeriesID] = item
+		}
+	}
+
+	rows, err := tx.Query(`SELECT series_id, added FROM pending_favorite_ops WHERE scope = ?`, scope)
+	if err != nil {
+		return err
+	}
+	var pendingAdds, pendingRemoves []string
+	for rows.Next() {
+		var id string
+		var added int
+		if err := rows.Scan(&id, &added); err != nil {
+			rows.Close()
+			return err
+		}
+		if added != 0 {
+			pendingAdds = append(pendingAdds, id)
+		} else {
+			pendingRemoves = append(pendingRemoves, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+
+	for _, id := range pendingAdds {
+		if _, ok := desired[id]; ok {
+			continue
+		}
+		var item FavoriteItem
+		err := tx.QueryRow(`
+			SELECT series_id, title, cover_url, description, total_episodes, added_at
+			FROM favorites WHERE series_id = ?
+		`, id).Scan(&item.SeriesID, &item.Title, &item.CoverURL, &item.Description, &item.TotalEpisodes, &item.AddedAt)
+		if err == nil {
+			desired[id] = item
+		} else if err != sql.ErrNoRows {
+			return err
+		}
+	}
+	for _, id := range pendingRemoves {
+		delete(desired, id)
+	}
+
+	if _, err := tx.Exec(`DELETE FROM favorites`); err != nil {
+		return err
+	}
+	stmt, err := tx.Prepare(`
+		INSERT INTO favorites (series_id, title, cover_url, description, total_episodes, added_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+	`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, item := range desired {
+		if item.AddedAt <= 0 {
+			item.AddedAt = time.Now().Unix()
+		}
+		if _, err := stmt.Exec(item.SeriesID, item.Title, item.CoverURL, item.Description, item.TotalEpisodes, item.AddedAt); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 func (s *Store) QueueFavoriteOp(seriesID string, added bool, scopes ...string) error {
 	if strings.TrimSpace(seriesID) == "" {
 		return fmt.Errorf("待同步收藏 ID 无效")

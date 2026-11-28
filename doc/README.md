@@ -19,6 +19,7 @@
 ## 账号与历史同步 `accounts/`
 
 - [观看历史与双向同步](accounts/history-sync.md)
+- [收藏同步参数修复与在线验证](accounts/favorite-sync-fix-2026-11-28.md)
 - [账号身份规范化与历史恢复](accounts/history-identity-recovery-2026-11-15.md)
 - [扫码登录](accounts/qr-login-2026-11-15.md)
 

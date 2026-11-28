@@ -724,9 +724,16 @@ func (s *Service) syncRemoteFavorites(ctx context.Context, generation uint64) er
 	if err != nil {
 		return err
 	}
-	_, err = s.syncPendingFavoriteOps()
-	if err != nil {
-		return fmt.Errorf("收藏待同步操作未完成: %w", err)
+	processed, pendingErr := s.syncPendingFavoriteOps()
+	if pendingErr != nil {
+		var uploadErr *favoriteUploadError
+		if !errors.As(pendingErr, &uploadErr) || errors.Is(pendingErr, errSyncSessionChanged) || ctx.Err() != nil {
+			return fmt.Errorf("收藏待同步操作未完成: %w", pendingErr)
+		}
+		// A rejected or temporarily unavailable mutation must remain queued, but
+		// it must not prevent a read of the cloud shelf. Log only a safe reason
+		// code; never include the series ID, account scope, request, or raw error.
+		log.Printf("[favorites] pending upload failed; continuing cloud pull; failed operation retained for retry (reason=%s, earlier_completed=%d)", favoriteUploadFailureReason(pendingErr), processed)
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -765,7 +772,7 @@ func (s *Service) syncRemoteFavorites(ctx context.Context, generation uint64) er
 			return fmt.Errorf("收藏书架仅返回部分记录")
 		}
 		if s.currentFavoriteGeneration() == generation && s.syncSessionCurrent(session) && s.favoriteSnapshotSettled() {
-			if err := s.store.ReplaceFavoriteBatch(nil); err != nil {
+			if err := s.store.ReconcileFavoriteBatch(nil, session.scope); err != nil {
 				return err
 			}
 		}
@@ -856,7 +863,7 @@ func (s *Service) syncRemoteFavorites(ctx context.Context, generation uint64) er
 	if s.currentFavoriteGeneration() != generation || !s.favoriteSnapshotSettled() {
 		return nil
 	}
-	if err := s.store.ReplaceFavoriteBatch(favBatch); err != nil {
+	if err := s.store.ReconcileFavoriteBatch(favBatch, session.scope); err != nil {
 		return err
 	}
 	s.refreshFavoriteCache(generation)
@@ -883,6 +890,32 @@ func (s *Service) syncFavoriteSnapshotWithRetry(ctx context.Context, generation 
 		backoff *= 2
 	}
 	return lastErr
+}
+
+func favoriteUploadFailureReason(err error) string {
+	if errors.Is(err, hgapi.ErrParameterInvalid) {
+		return "code_100103"
+	}
+	var apiErr *hgapi.APIError
+	if errors.As(err, &apiErr) {
+		code := apiErr.Code
+		if code != "" && len(code) <= 16 {
+			for _, r := range code {
+				if (r < '0' || r > '9') && (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && r != '_' && r != '-' {
+					return "api_error"
+				}
+			}
+			return "code_" + code
+		}
+		return "api_error"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "canceled"
+	}
+	return "request_failed"
 }
 
 func (s *Service) refreshFavoriteCache(generation uint64) {

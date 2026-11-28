@@ -18,6 +18,11 @@ const (
 
 var errParameterInvalid = hgapi.ErrParameterInvalid
 
+type favoriteUploadError struct{ err error }
+
+func (e *favoriteUploadError) Error() string { return e.err.Error() }
+func (e *favoriteUploadError) Unwrap() error { return e.err }
+
 type historyUploadRetry struct {
 	attempt int
 	nextAt  time.Time
@@ -413,6 +418,8 @@ func (s *Service) syncPendingFavoriteOps() (int, error) {
 			cancel()
 			if err == nil {
 				err = s.store.AckFavoriteOps([]userstore.PendingFavoriteOp{item})
+			} else {
+				err = &favoriteUploadError{err: err}
 			}
 			if err != nil {
 				if processed > 0 {
