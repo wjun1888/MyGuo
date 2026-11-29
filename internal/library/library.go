@@ -701,18 +701,16 @@ func (s *Service) RefreshFavorites(ctx context.Context) ([]FavoriteItem, error) 
 	if cookies, _ := s.credentials(); cookies == "" {
 		return s.GetFavorites(ctx)
 	}
-	if err := s.syncFavoriteSnapshotWithRetry(ctx, s.currentFavoriteGeneration()); err != nil {
-		localItems, localErr := s.store.GetFavorites()
-		if localErr != nil {
-			return nil, errors.Join(err, localErr)
-		}
-		for i := range localItems {
-			localItems[i].CoverURL = s.imageURL(localItems[i].CoverURL)
-		}
-		log.Printf("[favorites] refresh degraded to local snapshot: %v", err)
-		return sanitize.Sanitize(localItems), err
+	syncErr := s.syncFavoriteSnapshotWithRetry(ctx, s.currentFavoriteGeneration())
+	// Do not issue a second cloud read when the refreshed shelf is empty.
+	items, readErr := s.store.GetFavorites()
+	if readErr != nil {
+		return nil, errors.Join(syncErr, readErr)
 	}
-	return s.GetFavorites(ctx)
+	for i := range items {
+		items[i].CoverURL = s.imageURL(items[i].CoverURL)
+	}
+	return sanitize.Sanitize(items), syncErr
 }
 
 func (s *Service) syncRemoteFavorites(ctx context.Context, generation uint64) error {
@@ -736,109 +734,46 @@ func (s *Service) syncRemoteFavorites(ctx context.Context, generation uint64) er
 		log.Printf("[favorites] pending upload failed; continuing cloud pull; failed operation retained for retry (reason=%s, earlier_completed=%d)", favoriteUploadFailureReason(pendingErr), processed)
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 
 	if !s.syncSessionCurrent(session) {
 		return nil
 	}
-	api := s.apiForSession(session)
-	shelfResp, err := api.Favorites(ctx)
+	shelf, err := s.fetchAccountFavorites(ctx, session)
 	if err != nil {
 		return err
 	}
-
-	shelf := *shelfResp.Data.VideoShelfInfo
-
-	// The shelf response is authoritative only after every remote ID can be
-	// represented locally. If metadata lookup is partial, merge what we have
-	// and retry later rather than treating unresolved entries as deletions.
-	remoteIDs := make(map[string]bool)
-	seen := make(map[string]bool)
-	for _, it := range shelf {
-		if !mediautil.ValidContentID(it.SeriesID) {
-			return fmt.Errorf("收藏书架包含无效内容 ID")
+	// A complete shelf is authoritative for membership even when it only
+	// contains IDs. Detail lookups below are optional.
+	favBatch := make([]FavoriteItem, 0, len(shelf))
+	for _, row := range shelf {
+		seriesID := firstNonEmpty(string(row.SeriesID), string(row.VideoData.SeriesID))
+		item := FavoriteItem{
+			SeriesID:      seriesID,
+			Title:         firstNonEmpty(row.SeriesTitle, row.VideoData.Title),
+			CoverURL:      mediautil.NormalizeImageURL(firstNonEmpty(row.SeriesCoverURL, row.VideoData.Cover)),
+			Description:   firstNonEmpty(row.SeriesIntro, row.VideoData.Description),
+			TotalEpisodes: row.VideoData.EpisodeCnt,
+			AddedAt:       row.ModifyTime / 1000,
 		}
-		if it.SeriesID != "" && !seen[it.SeriesID] {
-			seen[it.SeriesID] = true
-			remoteIDs[it.SeriesID] = true
-		}
-	}
-	if len(remoteIDs) == 0 {
-		s.favMutationMu.Lock()
-		defer s.favMutationMu.Unlock()
-		if shelfResp.HasMore {
-			s.refreshFavoriteCache(generation)
-			return fmt.Errorf("收藏书架仅返回部分记录")
-		}
-		if s.currentFavoriteGeneration() == generation && s.syncSessionCurrent(session) && s.favoriteSnapshotSettled() {
-			if err := s.store.ReconcileFavoriteBatch(nil, session.scope); err != nil {
-				return err
+		if exist, ok := s.store.GetFavoriteItem(seriesID); ok {
+			item.Title = firstNonEmpty(item.Title, exist.Title)
+			item.CoverURL = firstNonEmpty(item.CoverURL, mediautil.NormalizeImageURL(exist.CoverURL))
+			item.Description = firstNonEmpty(item.Description, exist.Description)
+			if item.TotalEpisodes <= 0 {
+				item.TotalEpisodes = exist.TotalEpisodes
+			}
+			if item.AddedAt <= 0 {
+				item.AddedAt = exist.AddedAt
 			}
 		}
-		s.refreshFavoriteCache(generation)
-		return nil
+		favBatch = append(favBatch, item)
 	}
-
-	var missingIDs []string
-	for id := range remoteIDs {
-		if exist, ok := s.store.GetFavoriteItem(id); ok && exist.Title != "" && exist.CoverURL != "" {
-			continue
-		}
-		missingIDs = append(missingIDs, id)
-	}
-
-	detailsMap := make(map[string]model.SeriesDetail)
-	if len(missingIDs) > 0 {
-		for i := 0; i < len(missingIDs); i += 100 {
-			end := i + 100
-			if end > len(missingIDs) {
-				end = len(missingIDs)
-			}
-			bCtx, bCancel := context.WithTimeout(ctx, 8*time.Second)
-			batch, bErr := s.client.GetSeriesBatch(bCtx, missingIDs[i:end])
-			bCancel()
-			if bErr == nil {
-				for _, b := range batch {
-					if b.Series != nil && b.Series.ID != "" {
-						detailsMap[b.Series.ID] = b
-					}
-				}
-			}
-		}
-	}
-
-	var favBatch []FavoriteItem
-	resolvedIDs := make(map[string]bool)
-	for _, it := range shelf {
-		if it.SeriesID == "" || resolvedIDs[it.SeriesID] {
-			continue
-		}
-		modTime := time.Now().Unix()
-		if it.ModifyTime > 0 {
-			modTime = it.ModifyTime / 1000
-		}
-
-		if b, ok := detailsMap[it.SeriesID]; ok {
-			favBatch = append(favBatch, FavoriteItem{
-				SeriesID:      b.Series.ID,
-				Title:         b.Series.Title,
-				CoverURL:      mediautil.NormalizeImageURL(b.Series.CoverURL),
-				Description:   b.Series.Description,
-				TotalEpisodes: b.Series.EpisodeCount,
-				AddedAt:       modTime,
-			})
-			resolvedIDs[it.SeriesID] = true
-		} else if exist, ok := s.store.GetFavoriteItem(it.SeriesID); ok {
-			favBatch = append(favBatch, FavoriteItem{
-				SeriesID:      exist.SeriesID,
-				Title:         exist.Title,
-				CoverURL:      exist.CoverURL,
-				Description:   exist.Description,
-				TotalEpisodes: exist.TotalEpisodes,
-				AddedAt:       modTime,
-			})
-			resolvedIDs[it.SeriesID] = true
+	s.enrichFavoriteMetadata(ctx, session, favBatch)
+	for i := range favBatch {
+		if favBatch[i].Title == "" {
+			favBatch[i].Title = unknownFavoriteTitle
 		}
 	}
 
@@ -852,14 +787,6 @@ func (s *Service) syncRemoteFavorites(ctx context.Context, generation uint64) er
 			return err
 		}
 	}
-	if shelfResp.HasMore {
-		s.refreshFavoriteCache(generation)
-		return fmt.Errorf("收藏书架仅返回部分记录")
-	}
-	if len(resolvedIDs) != len(remoteIDs) {
-		s.refreshFavoriteCache(generation)
-		return fmt.Errorf("部分收藏缺少剧集详情，已保留可用记录")
-	}
 	if s.currentFavoriteGeneration() != generation || !s.favoriteSnapshotSettled() {
 		return nil
 	}
@@ -868,6 +795,95 @@ func (s *Service) syncRemoteFavorites(ctx context.Context, generation uint64) er
 	}
 	s.refreshFavoriteCache(generation)
 	return nil
+}
+
+const unknownFavoriteTitle = "未知短剧"
+
+func (s *Service) enrichFavoriteMetadata(ctx context.Context, session syncSession, items []FavoriteItem) {
+	if s.seriesBatch == nil {
+		return
+	}
+	var ids []string
+	byID := make(map[string]*FavoriteItem)
+	for i := range items {
+		item := &items[i]
+		if item.Title == "" || item.Title == unknownFavoriteTitle || item.CoverURL == "" {
+			ids = append(ids, item.SeriesID)
+			byID[item.SeriesID] = item
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	detailCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	const batchSize = 10
+	for i := 0; i < len(ids) && detailCtx.Err() == nil && s.syncSessionCurrent(session); i += batchSize {
+		details, err := s.seriesBatch(detailCtx, ids[i:min(i+batchSize, len(ids))])
+		for _, detail := range details {
+			if detail.Series == nil {
+				continue
+			}
+			series := detail.Series
+			item := byID[series.ID]
+			if item == nil {
+				continue
+			}
+			if item.Title == "" || item.Title == unknownFavoriteTitle {
+				item.Title = firstNonEmpty(series.Title, item.Title)
+			}
+			item.CoverURL = firstNonEmpty(item.CoverURL, mediautil.NormalizeImageURL(series.CoverURL))
+			item.Description = firstNonEmpty(item.Description, series.Description)
+			if item.TotalEpisodes <= 0 {
+				item.TotalEpisodes = series.EpisodeCount
+			}
+		}
+		if err != nil {
+			log.Print("[favorites] optional series details unavailable; keeping cloud shelf")
+			break
+		}
+	}
+}
+
+const favoriteMaxPages = 100
+
+func (s *Service) fetchAccountFavorites(ctx context.Context, session syncSession) ([]hgapi.FavoriteShelfRow, error) {
+	var rows []hgapi.FavoriteShelfRow
+	seen := make(map[string]bool)
+	offset := 0
+	for pageIndex := 0; pageIndex < favoriteMaxPages; pageIndex++ {
+		if !s.syncSessionCurrent(session) {
+			return nil, errSyncSessionChanged
+		}
+		page, err := s.apiForSession(session).Favorites(ctx, offset)
+		if err != nil {
+			return nil, err
+		}
+		newRows := 0
+		for _, row := range *page.Data.VideoShelfInfo {
+			id := firstNonEmpty(string(row.SeriesID), string(row.VideoData.SeriesID))
+			if !mediautil.ValidContentID(id) {
+				return nil, fmt.Errorf("收藏书架包含无效内容 ID")
+			}
+			if !seen[id] {
+				seen[id] = true
+				rows = append(rows, row)
+				newRows++
+			}
+		}
+		if !page.HasMore {
+			return rows, nil
+		}
+		next := page.Data.NextOffset
+		if next <= offset {
+			next = offset + len(*page.Data.VideoShelfInfo)
+		}
+		if len(*page.Data.VideoShelfInfo) == 0 || newRows == 0 || next <= offset {
+			return nil, fmt.Errorf("收藏书架分页游标无效")
+		}
+		offset = next
+	}
+	return nil, fmt.Errorf("收藏书架分页超过上限")
 }
 
 func (s *Service) syncFavoriteSnapshotWithRetry(ctx context.Context, generation uint64) error {
@@ -1049,11 +1065,19 @@ func (s *Service) RefreshLikes(ctx context.Context) ([]LikeItem, error) {
 	if cookies, _ := s.credentials(); cookies == "" {
 		return s.GetLikes(ctx)
 	}
-	if err := s.syncRemoteLikes(ctx, s.currentLikeGeneration()); err != nil {
-		return nil, err
+	syncErr := s.syncRemoteLikes(ctx, s.currentLikeGeneration())
+	// Read locally after syncing. GetLikes would pull again if the snapshot is empty.
+	items, readErr := s.store.GetLikes()
+	if readErr != nil {
+		return nil, errors.Join(syncErr, readErr)
 	}
-	return s.GetLikes(ctx)
+	for i := range items {
+		items[i].CoverURL = s.imageURL(items[i].CoverURL)
+	}
+	return sanitize.Sanitize(items), syncErr
 }
+
+var errUnconfirmedEmptyLikes = errors.New("点赞接口未明确返回空列表")
 
 func (s *Service) syncRemoteLikes(ctx context.Context, generation uint64) error {
 	s.likeRemoteMu.Lock()
@@ -1064,11 +1088,12 @@ func (s *Service) syncRemoteLikes(ctx context.Context, generation uint64) error 
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	items, err := s.fetchAccountLikes(ctx)
 	var incomplete *incompleteLikesError
-	if err != nil && !errors.As(err, &incomplete) {
+	unconfirmedEmpty := errors.Is(err, errUnconfirmedEmptyLikes)
+	if err != nil && !unconfirmedEmpty && !errors.As(err, &incomplete) {
 		return err
 	}
 	if incomplete != nil {
@@ -1092,6 +1117,15 @@ func (s *Service) syncRemoteLikes(ctx context.Context, generation uint64) error 
 	s.likeMu.Lock()
 	defer s.likeMu.Unlock()
 	if s.likeGeneration != generation || !s.syncSessionCurrent(session) {
+		return nil
+	}
+	if unconfirmedEmpty {
+		// Some accounts omit the empty list. This is enough to show an empty
+		// view if nothing is cached, but not enough to delete existing likes.
+		local, readErr := s.store.GetLikes()
+		if readErr != nil || len(local) > 0 {
+			return errors.Join(err, readErr)
+		}
 		return nil
 	}
 	if err := s.store.ReplaceLikeBatch(items); err != nil {
@@ -1125,7 +1159,7 @@ func (s *Service) fetchAccountLikes(ctx context.Context) ([]LikeItem, error) {
 	incompleteSeriesIDs := make(map[string]bool)
 	seen := make(map[string]bool)
 	offset := 0
-	for page := 0; page < 10; page++ {
+	for page := 0; page < likeMaxPages; page++ {
 		if !s.syncSessionCurrent(session) {
 			return nil, errSyncSessionChanged
 		}
@@ -1134,12 +1168,18 @@ func (s *Service) fetchAccountLikes(ctx context.Context) ([]LikeItem, error) {
 		if err != nil {
 			return nil, err
 		}
+		if res.Data.MixedDataList == nil {
+			if page == 0 && !res.HasMore && !res.Data.HasMore && res.Data.NextOffset == 0 {
+				return nil, errUnconfirmedEmptyLikes
+			}
+			return nil, fmt.Errorf("点赞接口分页不完整")
+		}
 
 		for _, row := range res.Data.MixedDataList {
 			video := row.VideoData
-			seriesID := firstNonEmpty(row.SeriesID, video.SeriesID, row.BookID)
-			episodeID := strings.TrimSpace(video.Vid)
-			title := firstNonEmpty(row.SeriesTitle, video.Detail.SeriesTitle, video.Title)
+			seriesID := firstNonEmpty(string(row.SeriesID), string(video.SeriesID), string(row.BookID))
+			episodeID := strings.TrimSpace(string(video.Vid))
+			title := firstNonEmpty(row.SeriesTitle, video.DetailSeriesTitle(), video.Title)
 			cover := firstNonEmpty(row.SeriesCoverURL, video.CoverURL, video.Cover, video.ThumbURL)
 			addedAt := video.DiggTime / 1000
 			if addedAt <= 0 {
@@ -1150,8 +1190,11 @@ func (s *Service) fetchAccountLikes(ctx context.Context) ([]LikeItem, error) {
 				incompleteSeriesIDs[seriesID] = true
 				continue
 			}
-			if seriesID == "" || title == "" || seen[key] {
+			if seriesID == "" || seen[key] {
 				continue
+			}
+			if title == "" {
+				title = "未知短剧"
 			}
 			seen[key] = true
 			results = append(results, LikeItem{
@@ -1183,6 +1226,8 @@ func (s *Service) fetchAccountLikes(ctx context.Context) ([]LikeItem, error) {
 	}
 	return nil, fmt.Errorf("点赞接口分页超过上限")
 }
+
+const likeMaxPages = 100
 
 func (s *Service) requestEpisodeLikeMutation(ctx context.Context, seriesID, episodeID string, liked bool) error {
 	session, err := s.sessionForRequest(ctx)

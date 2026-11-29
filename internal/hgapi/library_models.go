@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"strings"
 )
 
 type HistoryRow struct {
@@ -100,12 +101,55 @@ type FavoritesResponse struct {
 	Code    *int `json:"code"`
 	HasMore bool `json:"has_more"`
 	Data    *struct {
-		HasMore        bool `json:"has_more"`
-		VideoShelfInfo *[]struct {
-			SeriesID   string `json:"series_id"`
-			ModifyTime int64  `json:"modify_time"`
-		} `json:"video_shelf_info"`
+		HasMore        bool                `json:"has_more"`
+		NextOffset     int                 `json:"next_offset"`
+		VideoShelfInfo *[]FavoriteShelfRow `json:"video_shelf_info"`
 	} `json:"data"`
+}
+
+type FavoriteShelfRow struct {
+	SeriesID       flexibleID `json:"series_id"`
+	ModifyTime     int64      `json:"modify_time"`
+	SeriesTitle    string     `json:"series_title"`
+	SeriesCoverURL string     `json:"series_cover_url"`
+	SeriesIntro    string     `json:"series_intro"`
+	VideoData      struct {
+		SeriesID    flexibleID `json:"series_id"`
+		EpisodeCnt  int        `json:"episode_cnt"`
+		Title       string     `json:"title"`
+		Cover       string     `json:"cover"`
+		Description string     `json:"video_desc"`
+	} `json:"video_data"`
+}
+
+// flexibleID accepts the integer and string IDs emitted by different account
+// API versions while preserving the exact decimal representation.
+type flexibleID string
+
+func (id *flexibleID) UnmarshalJSON(data []byte) error {
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 || bytes.Equal(data, []byte("null")) {
+		*id = ""
+		return nil
+	}
+	if data[0] == '"' {
+		var value string
+		if err := json.Unmarshal(data, &value); err != nil {
+			return err
+		}
+		*id = flexibleID(strings.TrimSpace(value))
+		return nil
+	}
+	if data[0] < '0' || data[0] > '9' {
+		return fmt.Errorf("ID must be a string or decimal number")
+	}
+	for _, ch := range data {
+		if ch < '0' || ch > '9' {
+			return fmt.Errorf("ID must be a decimal number")
+		}
+	}
+	*id = flexibleID(data)
+	return nil
 }
 
 func parseFavoritesResponse(body []byte) (*FavoritesResponse, error) {
@@ -114,7 +158,13 @@ func parseFavoritesResponse(body []byte) (*FavoritesResponse, error) {
 	if err := json.Unmarshal(body, &shelfResp); err != nil {
 		return nil, fmt.Errorf("收藏书架响应解析失败: %w", err)
 	}
-	if shelfResp.Code == nil || *shelfResp.Code != 0 || shelfResp.Data == nil || shelfResp.Data.VideoShelfInfo == nil {
+	if shelfResp.Code == nil {
+		return nil, fmt.Errorf("收藏书架响应缺少业务状态")
+	}
+	if *shelfResp.Code != 0 {
+		return nil, fmt.Errorf("收藏书架接口业务失败 (code=%d)", *shelfResp.Code)
+	}
+	if shelfResp.Data == nil || shelfResp.Data.VideoShelfInfo == nil {
 		return nil, fmt.Errorf("收藏书架返回不完整")
 	}
 	shelfResp.HasMore = shelfResp.HasMore || shelfResp.Data.HasMore
@@ -125,31 +175,47 @@ type LikesResponse struct {
 	Code    *int `json:"code"`
 	HasMore bool `json:"has_more"`
 	Data    *struct {
-		HasMore       bool `json:"has_more"`
-		NextOffset    int  `json:"next_offset"`
-		MixedDataList []struct {
-			SeriesID       string `json:"series_id"`
-			BookID         string `json:"book_id"`
-			SeriesTitle    string `json:"series_title"`
-			SeriesCoverURL string `json:"series_cover_url"`
-			SeriesIntro    string `json:"series_intro"`
-			VideoData      struct {
-				SeriesID    string `json:"series_id"`
-				Vid         string `json:"vid"`
-				Title       string `json:"title"`
-				Cover       string `json:"cover"`
-				CoverURL    string `json:"cover_url"`
-				ThumbURL    string `json:"thumb_url"`
-				Description string `json:"video_desc"`
-				EpisodeCnt  int    `json:"episode_cnt"`
-				DiggTime    int64  `json:"user_digg_timestamp_ms"`
-				CreateTime  int64  `json:"create_time"`
-				Detail      struct {
-					SeriesTitle string `json:"series_title"`
-				} `json:"video_detail"`
-			} `json:"video_data"`
-		} `json:"mixed_data_list"`
+		HasMore       bool      `json:"has_more"`
+		NextOffset    int       `json:"next_offset"`
+		MixedDataList []LikeRow `json:"mixed_data_list"`
 	} `json:"data"`
+}
+
+type LikeRow struct {
+	SeriesID       flexibleID    `json:"series_id"`
+	BookID         flexibleID    `json:"book_id"`
+	SeriesTitle    string        `json:"series_title"`
+	SeriesCoverURL string        `json:"series_cover_url"`
+	SeriesIntro    string        `json:"series_intro"`
+	VideoData      LikeVideoData `json:"video_data"`
+}
+
+type LikeVideoData struct {
+	SeriesID    flexibleID      `json:"series_id"`
+	Vid         flexibleID      `json:"vid"`
+	Title       string          `json:"title"`
+	Cover       string          `json:"cover"`
+	CoverURL    string          `json:"cover_url"`
+	ThumbURL    string          `json:"thumb_url"`
+	Description string          `json:"video_desc"`
+	EpisodeCnt  int             `json:"episode_cnt"`
+	DiggTime    int64           `json:"user_digg_timestamp_ms"`
+	CreateTime  int64           `json:"create_time"`
+	Detail      json.RawMessage `json:"video_detail"`
+}
+
+func (video LikeVideoData) DetailSeriesTitle() string {
+	var detail struct {
+		SeriesTitle string `json:"series_title"`
+		Title       string `json:"title"`
+	}
+	if len(video.Detail) > 0 && json.Unmarshal(video.Detail, &detail) == nil {
+		if detail.SeriesTitle != "" {
+			return detail.SeriesTitle
+		}
+		return detail.Title
+	}
+	return ""
 }
 
 func parseLikesResponse(body []byte) (*LikesResponse, error) {
@@ -158,9 +224,16 @@ func parseLikesResponse(body []byte) (*LikesResponse, error) {
 	if err := json.Unmarshal(body, &res); err != nil {
 		return nil, err
 	}
-	if res.Code == nil || *res.Code != 0 || res.Data == nil || res.Data.MixedDataList == nil {
-		return nil, fmt.Errorf("点赞接口返回不完整或业务失败")
+	if res.Code == nil {
+		return nil, fmt.Errorf("点赞响应缺少业务状态")
 	}
+	if *res.Code != 0 {
+		return nil, fmt.Errorf("点赞接口业务失败 (code=%d)", *res.Code)
+	}
+	if res.Data == nil {
+		return nil, fmt.Errorf("点赞接口响应缺少 data")
+	}
+	res.HasMore = res.HasMore || res.Data.HasMore
 
 	return &res, nil
 }

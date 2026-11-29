@@ -53,12 +53,15 @@ func (c *SessionClient) History(ctx context.Context, offset int64, series string
 	return page, nil
 }
 
-func (c *SessionClient) Favorites(ctx context.Context) (*FavoritesResponse, error) {
+func (c *SessionClient) Favorites(ctx context.Context, offset int) (*FavoritesResponse, error) {
 	if err := c.requireAccount(); err != nil {
 		return nil, err
 	}
+	if offset < 0 {
+		return nil, ErrParamInvalid
+	}
 	s := c.session
-	pairs := [][2]string{{"aid", "8662"}, {"app_name", "novelread"}, {"version_code", "73932"}, {"device_platform", "android"}, {"device_id", s.DeviceID}, {"iid", s.InstallID}}
+	pairs := [][2]string{{"aid", "8662"}, {"app_name", "novelread"}, {"version_code", "73932"}, {"device_platform", "android"}, {"device_id", s.DeviceID}, {"iid", s.InstallID}, {"offset", strconv.Itoa(offset)}}
 	body, err := c.call(ctx, endpoint{"收藏书架", accountOrigin, "/reading/bookapi/bookshelf/video/list/v", "GET", unsigned, 4 << 20}, pairs, nil, nil)
 
 	if err != nil {

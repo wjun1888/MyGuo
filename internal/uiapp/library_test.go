@@ -118,6 +118,50 @@ func TestLoadHistoryKeepsPartialRowsAlongsideSyncError(t *testing.T) {
 	}
 }
 
+func TestRefreshFailureWithCachedCollectionKeepsItemsWithoutWarning(t *testing.T) {
+	provider := &partialHistoryLibrary{
+		fakeLibrary: fakeLibrary{
+			favorites: []ipc.FavoriteItem{{SeriesID: "710000000000001", Title: "已缓存的收藏"}},
+			err:       errors.New("cloud shelf is incomplete"),
+		},
+	}
+	app := NewTestApp()
+	app.view = "favorites"
+	app.libraryData = provider
+	app.SetInvalidator(func() {})
+	app.loadLibraryWithRefresh(libraryFavorites, true)
+
+	state := app.LibraryState().Favorites
+	if state.Loading || !state.Loaded || state.Empty || state.Error != "" || len(state.Items) != 1 {
+		t.Fatalf("cached favorites state = %+v", state)
+	}
+
+	tt := ui.NewTester(app.Render, 1200, 800)
+	tt.Frame()
+	if !tt.HasText("已缓存的收藏") || tt.HasText("数据加载失败") || tt.HasText("立即重试") {
+		t.Fatalf("cached collection warning leaked into view: %v", tt.Texts())
+	}
+	exportAuditScreenshot(t, tt, "cached-favorites-with-refresh-error")
+}
+
+func TestRefreshLikesShowsEmptyStateAfterSuccessfulEmptySync(t *testing.T) {
+	app := NewTestApp()
+	app.view, app.library.Tab = "likes", libraryLikes
+	app.libraryData = &partialHistoryLibrary{}
+	app.SetInvalidator(func() {})
+	app.loadLibraryWithRefresh(libraryLikes, true)
+	state := app.LibraryState().Likes
+	if state.Loading || !state.Loaded || !state.Empty || state.Error != "" {
+		t.Fatalf("empty likes state = %+v", state)
+	}
+	tt := ui.NewTester(app.Render, 1200, 800)
+	tt.Frame()
+	if !tt.HasText("暂无记录") || tt.HasText("数据加载失败") {
+		t.Fatalf("empty likes view = %v", tt.Texts())
+	}
+	exportAuditScreenshot(t, tt, "empty-likes-after-refresh")
+}
+
 func TestHistoryCardsNameMissingArtworkAndTitle(t *testing.T) {
 	const id = "710000000000001"
 	app := NewTestApp()

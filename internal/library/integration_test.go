@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"myguo/internal/hgapi/model"
 	userstore "myguo/internal/store"
 )
 
@@ -656,6 +658,66 @@ func TestStartFavoriteSyncFetchesAuthenticatedShelf(t *testing.T) {
 	}
 }
 
+func TestFavoriteSyncFollowsPagesAndUsesShelfMetadata(t *testing.T) {
+	log := &requestLog{}
+	service, store := newSyncTestService(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+		log.add(capturedRequest{path: r.URL.Path, body: []byte(strconv.Itoa(offset))})
+		if offset == 0 {
+			writeJSON(w, map[string]any{"code": 0, "data": map[string]any{
+				"has_more": true, "next_offset": 25,
+				"video_shelf_info": []map[string]any{{"video_data": map[string]any{"series_id": 710000000000001, "episode_cnt": 8}, "series_title": "第一页收藏", "series_cover_url": "https://media.invalid/one.jpg"}},
+			}})
+			return
+		}
+		writeJSON(w, map[string]any{"code": 0, "data": map[string]any{
+			"has_more":         false,
+			"video_shelf_info": []map[string]any{{"series_id": "710000000000002", "modify_time": time.Now().UnixMilli(), "series_title": "第二页收藏", "series_cover_url": "https://media.invalid/two.jpg"}},
+		}})
+	}))
+
+	if err := service.syncRemoteFavorites(context.Background(), service.currentFavoriteGeneration()); err != nil {
+		t.Fatalf("syncRemoteFavorites() = %v", err)
+	}
+	items, err := store.GetFavorites()
+	if err != nil || len(items) != 2 {
+		t.Fatalf("synced favorites = %#v, %v; want both pages", items, err)
+	}
+	got := map[string]string{}
+	for _, item := range items {
+		got[item.SeriesID] = item.Title
+	}
+	if got["710000000000001"] != "第一页收藏" || got["710000000000002"] != "第二页收藏" {
+		t.Fatalf("favorites from page metadata = %#v", got)
+	}
+	calls := log.matching("bookshelf/video/list")
+	if len(calls) != 2 || string(calls[0].body) != "0" || string(calls[1].body) != "25" {
+		t.Fatalf("favorite offsets = %v, want 0 then 25", calls)
+	}
+}
+
+func TestFavoriteSyncKeepsIDOnlyShelfWhenOptionalDetailsFail(t *testing.T) {
+	const seriesID = "710000000000009"
+	service, store := newSyncTestService(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "bookshelf/video/list/v") {
+			t.Errorf("unexpected request path %q", r.URL.Path)
+		}
+		writeJSON(w, map[string]any{"code": 0, "data": map[string]any{
+			"video_shelf_info": []map[string]any{{"series_id": seriesID, "modify_time": time.Now().UnixMilli()}},
+		}})
+	}))
+	service.seriesBatch = func(context.Context, []string) ([]model.SeriesDetail, error) {
+		return nil, errors.New("optional metadata service unavailable")
+	}
+	if err := service.syncRemoteFavorites(context.Background(), service.currentFavoriteGeneration()); err != nil {
+		t.Fatalf("ID-only shelf should sync even when optional detail lookup fails: %v", err)
+	}
+	items, err := store.GetFavorites()
+	if err != nil || len(items) != 1 || items[0].SeriesID != seriesID || items[0].Title != unknownFavoriteTitle {
+		t.Fatalf("ID-only favorite fallback = %#v, %v", items, err)
+	}
+}
+
 func TestPartialFavoriteShelfMergesWithoutDeletingLocalFavorites(t *testing.T) {
 	const remoteID = "710000000000001"
 	const localOnlyID = "710000000000002"
@@ -750,6 +812,90 @@ func TestRemoteLikesReplaceLocalSet(t *testing.T) {
 	}
 	if len(log.matching("ugc/action/mget")) != 1 {
 		t.Fatalf("remote like calls = %d, want 1", len(log.matching("ugc/action/mget")))
+	}
+}
+
+func TestRemoteLikesAcceptNumericNestedIDsAndSeriesMetadata(t *testing.T) {
+	service, store := newSyncTestService(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, map[string]any{"code": 0, "data": map[string]any{"mixed_data_list": []map[string]any{{
+			"video_data": map[string]any{
+				"series_id":    int64(710000000000001),
+				"vid":          int64(710000000000101),
+				"episode_cnt":  10,
+				"video_detail": map[string]any{"series_title": "内嵌系列标题"},
+			},
+		}}}})
+	}))
+	if err := service.syncRemoteLikes(context.Background(), service.currentLikeGeneration()); err != nil {
+		t.Fatalf("syncRemoteLikes() = %v", err)
+	}
+	likes, err := store.GetLikes()
+	if err != nil || len(likes) != 1 {
+		t.Fatalf("numeric nested likes = %#v, %v", likes, err)
+	}
+	if likes[0].SeriesID != "710000000000001" || likes[0].EpisodeID != "710000000000101" || likes[0].Title != "内嵌系列标题" {
+		t.Fatalf("numeric nested like row = %+v", likes[0])
+	}
+}
+
+func TestRefreshLikesRetainsLocalSnapshotWhenRemoteRefreshFails(t *testing.T) {
+	service, store := newSyncTestService(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, map[string]any{"code": 100103, "message": "PARAM_INVALID"})
+	}))
+	if err := store.ReplaceLikeBatch([]LikeItem{{
+		SeriesID: "710000000000001", EpisodeID: "710000000000101", Title: "本地点赞", CoverURL: "https://media.invalid/cover.jpg",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	items, err := service.RefreshLikes(context.Background())
+	if err == nil {
+		t.Fatal("RefreshLikes() error = nil for a failed remote refresh")
+	}
+	if len(items) != 1 || items[0].EpisodeID != "710000000000101" || items[0].Title != "本地点赞" {
+		t.Fatalf("degraded likes = %#v, want the authentic local snapshot", items)
+	}
+	stored, storeErr := store.GetLikes()
+	if storeErr != nil || len(stored) != 1 {
+		t.Fatalf("failed refresh changed local likes: %#v, %v", stored, storeErr)
+	}
+}
+
+func TestRefreshLikesHandlesSingleEmptyPage(t *testing.T) {
+	for _, tc := range []struct {
+		name, body    string
+		seed, wantErr bool
+	}{
+		{"omitted", `{"code":0,"data":{}}`, false, false},
+		{"null", `{"code":0,"data":{"mixed_data_list":null}}`, false, false},
+		{"explicit empty replaces cached rows", `{"code":0,"data":{"mixed_data_list":[]}}`, true, false},
+		{"omitted does not replace cached rows", `{"code":0,"data":{}}`, true, true},
+		{"omitted with more pages", `{"code":0,"data":{"has_more":true}}`, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := &requestLog{}
+			service, store := newSyncTestService(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				log.add(capturedRequest{path: r.URL.Path})
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			if tc.seed {
+				if err := store.ReplaceLikeBatch([]LikeItem{{SeriesID: "710000000000001", EpisodeID: "710000000000101", Title: "Local"}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			items, err := service.RefreshLikes(context.Background())
+			wantRows := 0
+			if tc.seed && tc.wantErr {
+				wantRows = 1
+			}
+			if (err != nil) != tc.wantErr || len(items) != wantRows {
+				t.Fatalf("RefreshLikes() = %+v, %v; want %d rows, error=%v", items, err, wantRows, tc.wantErr)
+			}
+			if calls := len(log.matching("ugc/action/mget")); calls != 1 {
+				t.Fatalf("likes calls = %d, want 1", calls)
+			}
+		})
 	}
 }
 

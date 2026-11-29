@@ -123,6 +123,41 @@ func TestGuestCannotWriteInteractionsOrUserLibrary(t *testing.T) {
 	}
 }
 
+func TestFavoriteAndLikeReadsSendExpectedOffsetsAndSession(t *testing.T) {
+	var paths []string
+	api := NewSessionClient(&http.Client{Transport: sessionTestTransport(func(r *http.Request) (*http.Response, error) {
+		paths = append(paths, r.URL.Path)
+		if r.Header.Get("Cookie") != "sessionid=original" || r.Header.Get("x-tt-token") != "token-original" {
+			t.Fatal("account list request lost its bound credentials")
+		}
+		switch r.URL.Path {
+		case "/reading/bookapi/bookshelf/video/list/v":
+			if r.URL.Query().Get("offset") != "24" {
+				t.Fatalf("favorite offset = %q", r.URL.Query().Get("offset"))
+			}
+			return apiTestResponse(`{"code":0,"data":{"video_shelf_info":[]}}`), nil
+		case "/reading/ugc/action/mget/v1/":
+			q := r.URL.Query()
+			if q.Get("offset") != "100" || q.Get("count") != "100" || q.Get("action_type") != "3" || q.Get("object_type_list") != "6,15,10" || r.Header.Get("x-gorgon") == "" {
+				t.Fatalf("like request query/signature mismatch: %v", q)
+			}
+			return apiTestResponse(`{"code":0,"data":{"mixed_data_list":[]}}`), nil
+		default:
+			t.Fatalf("unexpected account list endpoint %s", r.URL.Path)
+			return nil, nil
+		}
+	})}, testSession())
+	if _, err := api.Favorites(context.Background(), 24); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := api.Likes(context.Background(), 100); err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) != 2 {
+		t.Fatalf("account reads = %v, want two requests", paths)
+	}
+}
+
 func TestProgressUploadUsesProtocolFlagsAndPlaybackMilliseconds(t *testing.T) {
 	calls := 0
 	api := NewSessionClient(&http.Client{Transport: sessionTestTransport(func(r *http.Request) (*http.Response, error) {

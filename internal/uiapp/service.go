@@ -701,19 +701,15 @@ func (a *App) loadLibraryWithRefresh(tab LibraryTab, refresh bool) {
 	library = a.libraryAt(tab)
 	library.Loading = false
 	if err != nil {
-		// History synchronization is durable and self-healing: local rows and
-		// pending uploads remain available while the background worker retries.
-		// Keep transport and account-maintenance details out of the history UI.
-		library.Error = ""
-		if tab != libraryHistory {
-			library.Error = "数据加载失败，请稍后重试"
-		} else if len(items) == 0 {
-			library.Error = "暂时无法读取观看历史，请稍后重试"
-		}
 		log.Printf("[library] tab=%d load failed: %v", tab, err)
-		if len(items) == 0 && tab != libraryHistory {
-			a.invalidate()
-			return
+		// A sync failure shouldn't cover records the provider could still load.
+		if len(items) == 0 {
+			if tab != libraryHistory {
+				library.Error = "数据加载失败，请稍后重试"
+				a.invalidate()
+				return
+			}
+			library.Error = "暂时无法读取观看历史，请稍后重试"
 		}
 	}
 	sort.SliceStable(items, func(i, j int) bool {
