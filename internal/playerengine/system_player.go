@@ -64,6 +64,47 @@ type pipWindowSize struct {
 	width, height int
 }
 
+type pipDragGesture struct {
+	startX, startY float32
+	armed          bool
+	suppressClick  bool
+}
+
+func (g *pipDragGesture) observe(ev ui.InputEvent, width, height float32, begin func()) {
+	switch ev.Kind {
+	case ui.InputPointerDown:
+		g.startX, g.startY = ev.X, ev.Y
+		g.armed, g.suppressClick = ev.Button == 0, false
+	case ui.InputPointerMove:
+		if !g.armed || ev.Button != 0 {
+			return
+		}
+		// Leave the bottom-right button cluster available to its own controls.
+		if g.startY >= height-62 && g.startX >= width-180 {
+			g.armed = false
+			return
+		}
+		dx, dy := float64(ev.X-g.startX), float64(ev.Y-g.startY)
+		if math.Hypot(dx, dy) >= 5 {
+			g.armed, g.suppressClick = false, true
+			begin()
+		}
+	case ui.InputPointerUp:
+		g.armed = false
+		if ev.Canceled {
+			g.suppressClick = false
+		}
+	}
+}
+
+func (g *pipDragGesture) shouldToggle() bool {
+	if g.suppressClick {
+		g.suppressClick = false
+		return false
+	}
+	return true
+}
+
 func pipWindowSizeForFrame(width, height int) pipWindowSize {
 	if width <= 0 || height <= 0 {
 		return pipWindowSize{width: pipWindowTargetLongEdge, height: pipWindowTargetLongEdge * 9 / 16}
@@ -229,14 +270,21 @@ func (p *systemPlayer) togglePiPPlayback() {
 	}
 }
 
-func renderPiPSurface(c *ui.Context, playing bool, togglePlayback func()) {
+func renderPiPSurface(c *ui.Context, playing bool, togglePlayback func(), observe func(ui.InputEvent), shouldToggle func() bool) {
 	label := "播放画面，切换暂停或继续"
 	if playing {
 		label = "播放画面，点击暂停"
 	}
 	ui.ButtonBase(c.Key("pip-video-toggle")).Absolute().Fill().Label(label).
 		Description("点击视频画面可暂停或继续播放").Background(ui.Transparent).
-		OnClick(togglePlayback)
+		HandleInput(func(ev ui.InputEvent) bool {
+			observe(ev)
+			return false
+		}).OnClick(func() {
+		if shouldToggle() {
+			togglePlayback()
+		}
+	})
 }
 
 func renderPiPDragHandle(c *ui.Context) {
@@ -316,11 +364,23 @@ func (p *systemPlayer) TogglePictureInPicture(ctx context.Context) (err error) {
 		status := p.video.snapshot()
 		size := pipWindowSizeForFrame(status.Width, status.Height)
 		options := pipWindowOptions(size, pipWindowStateKey(status.Width, status.Height))
+		var win *mygo.Window
+		var drag pipDragGesture
 		options.Content = ui.View(func(c *ui.Context) {
 			ui.Box(c).Fill().Background(ui.RGB(0, 0, 0)).Children(func() {
 				if p.video != nil && !p.closed {
 					ui.Video(c.Key("pip-video"), p.video.player()).Fill().Fit(ui.Contain)
-					renderPiPSurface(c, p.video.snapshot().Playing, p.togglePiPPlayback)
+					width, height := c.Size()
+					handleInput := func(ev ui.InputEvent) {
+						drag.observe(ev, width, height, func() {
+							if win != nil {
+								beginPiPWindowDrag(win)
+							}
+						})
+					}
+					renderPiPSurface(c, p.video.snapshot().Playing, p.togglePiPPlayback, handleInput, func() bool {
+						return drag.shouldToggle()
+					})
 					renderPiPDragHandle(c)
 					renderPiPControls(c, p.video.snapshot().Playing, p.togglePiPPlayback, func() {
 						if p.pip != nil {
@@ -334,7 +394,7 @@ func (p *systemPlayer) TogglePictureInPicture(ctx context.Context) (err error) {
 				}
 			})
 		})
-		win := mygo.NewWindow(options)
+		win = mygo.NewWindow(options)
 		// SetMenu(nil) restores the app menu in MyGo. An explicit empty menu
 		// gives this Windows window no menu bar while leaving other windows alone.
 		win.SetMenu(pipWindowMenu())

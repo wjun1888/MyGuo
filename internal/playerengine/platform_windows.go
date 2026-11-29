@@ -6,8 +6,20 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/video"
+	"golang.org/x/sys/windows"
 	"myguo/internal/avkit"
 )
+
+var pipUser32 = windows.NewLazySystemDLL("user32.dll")
+
+func beginPiPWindowDrag(win *mygo.Window) {
+	hwnd := win.NativeHandle()
+	if hwnd == 0 {
+		return
+	}
+	pipUser32.NewProc("ReleaseCapture").Call()
+	pipUser32.NewProc("SendMessageW").Call(hwnd, 0x00A1, 2, 0) // WM_NCLBUTTONDOWN, HTCAPTION
+}
 
 func New() (avkit.Player, error) {
 	return newSystemPlayer(func(url string) (systemVideo, error) {

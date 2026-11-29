@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image/png"
 	"math"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -321,15 +324,18 @@ func TestPiPControlsExposeLargeAccessibleActions(t *testing.T) {
 	}
 }
 
-func TestPiPSurfaceTogglesPlaybackWithoutStealingControlClicks(t *testing.T) {
+func TestPiPSurfaceDragAndClickWithoutStealingControlClicks(t *testing.T) {
 	playing := true
-	toggles, minimizeClicks, returnClicks := 0, 0, 0
+	toggles, drags, minimizeClicks, returnClicks := 0, 0, 0, 0
+	var drag pipDragGesture
 	view := func(c *ui.Context) {
 		ui.Box(c).Fill().Background(ui.RGB(0, 0, 0)).Children(func() {
 			renderPiPSurface(c, playing, func() {
 				playing = !playing
 				toggles++
-			})
+			}, func(ev ui.InputEvent) {
+				drag.observe(ev, 400, 225, func() { drags++ })
+			}, func() bool { return drag.shouldToggle() })
 			renderPiPDragHandle(c)
 			renderPiPControls(c, playing, func() {
 				playing = !playing
@@ -350,12 +356,61 @@ func TestPiPSurfaceTogglesPlaybackWithoutStealingControlClicks(t *testing.T) {
 	if playing || toggles != 1 {
 		t.Fatal("surface click did not toggle the current playback state")
 	}
+	surface, _ = tt.Find("播放画面，切换暂停或继续")
+	tt.Press(surface.X+surface.W/2, surface.Y+surface.H/2)
+	tt.Move(surface.X+surface.W/2+12, surface.Y+surface.H/2+4)
+	tt.Release(surface.X+surface.W/2+12, surface.Y+surface.H/2+4)
+	if drags != 1 || toggles != 1 {
+		t.Fatalf("held surface movement should drag without toggling: drags=%d toggles=%d", drags, toggles)
+	}
+	tt.ClickAt(surface.X+surface.W/2, surface.Y+surface.H/2)
+	if toggles != 2 || !playing {
+		t.Fatal("surface click after drag did not toggle playback")
+	}
 	minimize, _ := tt.Find("最小化画中画")
 	tt.ClickAt(minimize.X+minimize.W/2, minimize.Y+minimize.H/2)
 	back, _ := tt.Find("返回主窗口")
 	tt.ClickAt(back.X+back.W/2, back.Y+back.H/2)
-	if toggles != 1 || minimizeClicks != 1 || returnClicks != 1 {
+	if toggles != 2 || minimizeClicks != 1 || returnClicks != 1 {
 		t.Fatalf("surface click layer stole control events: toggle=%d minimize=%d return=%d", toggles, minimizeClicks, returnClicks)
+	}
+	screenshotDir := "/tmp/mygo-ui-bugs/pip-drag"
+	if err := os.MkdirAll(screenshotDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	screenshot, err := os.Create(filepath.Join(screenshotDir, "pip-controls.png"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := png.Encode(screenshot, tt.Image()); err != nil {
+		screenshot.Close()
+		t.Fatal(err)
+	}
+	if err := screenshot.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPiPDragGestureSeparatesClickDragAndControls(t *testing.T) {
+	var drag pipDragGesture
+	drags := 0
+	begin := func() { drags++ }
+	drag.observe(ui.InputEvent{Kind: ui.InputPointerDown, Button: 0, X: 70, Y: 70}, 400, 225, begin)
+	drag.observe(ui.InputEvent{Kind: ui.InputPointerUp, Button: 0, X: 70, Y: 70}, 400, 225, begin)
+	if !drag.shouldToggle() || drags != 0 {
+		t.Fatal("stationary surface click was treated as a drag")
+	}
+	drag.observe(ui.InputEvent{Kind: ui.InputPointerDown, Button: 0, X: 70, Y: 70}, 400, 225, begin)
+	drag.observe(ui.InputEvent{Kind: ui.InputPointerMove, Button: 0, X: 80, Y: 73}, 400, 225, begin)
+	drag.observe(ui.InputEvent{Kind: ui.InputPointerUp, Button: 0, X: 80, Y: 73}, 400, 225, begin)
+	if drag.shouldToggle() || drags != 1 {
+		t.Fatal("surface drag was not started once or would also toggle playback")
+	}
+	drag.observe(ui.InputEvent{Kind: ui.InputPointerDown, Button: 0, X: 350, Y: 200}, 400, 225, begin)
+	drag.observe(ui.InputEvent{Kind: ui.InputPointerMove, Button: 0, X: 360, Y: 205}, 400, 225, begin)
+	drag.observe(ui.InputEvent{Kind: ui.InputPointerUp, Button: 0, X: 360, Y: 205}, 400, 225, begin)
+	if !drag.shouldToggle() || drags != 1 {
+		t.Fatal("control cluster gesture started moving the window or lost its click")
 	}
 }
 
@@ -364,7 +419,7 @@ func TestPiPDragHandleDoesNotOverlapControlsAtSmallSizes(t *testing.T) {
 		t.Run(fmt.Sprintf("%dx%d", size.width, size.height), func(t *testing.T) {
 			view := func(c *ui.Context) {
 				ui.Box(c).Fill().Background(ui.RGB(0, 0, 0)).Children(func() {
-					renderPiPSurface(c, true, func() {})
+					renderPiPSurface(c, true, func() {}, func(ui.InputEvent) {}, func() bool { return true })
 					renderPiPDragHandle(c)
 					renderPiPControls(c, true, func() {}, func() {}, func() {})
 				})
