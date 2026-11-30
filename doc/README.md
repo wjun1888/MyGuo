@@ -60,5 +60,5 @@ Git 历史查看。当前截图可通过 `MYGUO_NATIVE_SCREENSHOT_DIR` 按需导
 
 - [第三方组件及再分发说明](legal/THIRD_PARTY.md)
 
-应用使用说明保留在根目录 [中文 README](../README.zh-CN.md) 和
-[English README](../README.md)，版本说明保留在 [CHANGELOG](../CHANGELOG.md)。
+应用使用说明保留在根目录 [README](../README.md)，版本说明保留在
+[CHANGELOG](../CHANGELOG.md)。
