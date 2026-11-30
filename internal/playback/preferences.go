@@ -16,14 +16,15 @@ type DanmakuPreferences struct {
 	Rows       int     `json:"rows"`
 }
 type Preferences struct {
-	Version int                `json:"version"`
-	Quality string             `json:"quality"`
-	Rate    float64            `json:"rate"`
-	Volume  float64            `json:"volume"`
-	Muted   bool               `json:"muted"`
-	Fit     string             `json:"fit"`
-	Clear   bool               `json:"-"` // Current overlay visibility belongs to the playback session.
-	Danmaku DanmakuPreferences `json:"danmaku"`
+	Version       int                `json:"version"`
+	Quality       string             `json:"quality"`
+	Rate          float64            `json:"rate"`
+	Volume        float64            `json:"volume"`
+	Muted         bool               `json:"muted"`
+	Fit           string             `json:"fit"`
+	Clear         bool               `json:"-"` // Current overlay visibility belongs to the playback session.
+	WheelEpisodes bool               `json:"wheelEpisodes"`
+	Danmaku       DanmakuPreferences `json:"danmaku"`
 }
 
 func DefaultPreferences() Preferences {

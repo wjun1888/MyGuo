@@ -178,6 +178,17 @@ func (a *App) renderNativePlayerSettings(c *ui.Context, s playback.State, comman
 				})
 			}
 			if s.Panel == "settings" {
+				nativeSettingTitle(c, "播放手势")
+				wheel := s.Preferences.WheelEpisodes
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+					ui.Text(c, "滚轮切换剧集").Grow(1).FontSize(12).TextColor(ui.RGBA(255, 255, 255, .8))
+					ui.Switch(c.Key("player-wheel-episodes"), &wheel).Label("滚轮切换剧集").OnChange(func() {
+						next := s.Preferences
+						next.WheelEpisodes = wheel
+						command("preferences", next)
+					})
+				})
+				ui.Text(c, "在播放画面向下滚动切下一集，向上切上一集").FontSize(12).TextColor(ui.RGBA(255, 255, 255, .6)).FillWidth()
 				nativeSettingTitle(c, "声音")
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 					panelAction(c, "player-mute", chooseText(s.Preferences.Muted, "取消静音", "静音"), func() { command("mute", nil) })

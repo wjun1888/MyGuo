@@ -15,6 +15,8 @@ import (
 
 	"github.com/egoist/mygo"
 	_ "github.com/egoist/mygo/plugins/automation"
+	"github.com/egoist/mygo/plugins/updater"
+	updatenative "github.com/egoist/mygo/plugins/updater/native"
 	"github.com/egoist/mygo/ui"
 	"myguo/internal/avkit"
 	"myguo/internal/ipc"
@@ -152,6 +154,8 @@ func (b *fixtures) LikeDanmaku(ctx context.Context, ep, id string, liked bool) (
 }
 
 func main() {
+	// native.Init builds a menu containing the updater's menu item.
+	mygo.Use(updatenative.New(updater.Options{Language: "zh-Hans", DisableAutomaticChecks: true}))
 	source := flag.String("source", "http://127.0.0.1:18764/sample.mp4", "local test media")
 	landscapeSource := flag.String("landscape-source", "", "optional second feed item for aspect-ratio QA")
 	fallbackSource := flag.String("fallback-source", "", "optional complete source for HLS recovery QA")
@@ -205,13 +209,6 @@ func main() {
 		native.SetWindow(w)
 		native.SetMediaCommandHandler(app.MediaCommand)
 		native.SetPictureInPictureHandler(host.PictureInPicture)
-		native.SetScrollGestureHandler(func(p native.ScrollGesturePayload) {
-			cmd := "next"
-			if p.Direction == "up" {
-				cmd = "prev"
-			}
-			host.PlayerControl(cmd, nil)
-		})
 		native.StartScrollGestureMonitor()
 		app.SetInvalidator(w.Invalidate)
 		w.OnEnterFullScreen(func() { app.SetPlayerFullscreen(true) })

@@ -56,6 +56,7 @@ func (a *App) renderNativePlayerState(c *ui.Context, s playback.State) {
 					command("surface", nil)
 				}
 			})
+			a.trackPlayerWheel(surface, s, command)
 			a.trackSeriesPlayerPointer(surface, s, command)
 			if s.Preferences.Danmaku.Enabled && s.Status.Ready {
 				a.renderNativeDanmaku(c, s)

@@ -225,6 +225,7 @@ type Controller struct {
 	progressDone                      chan struct{}
 	feedWrites                        map[feedWriteKey]*feedWrite
 	preferencesPath                   string
+	wheelNotice                       wheelBoundaryNotice
 }
 
 type progressWrite struct {
@@ -736,6 +737,7 @@ func (c *Controller) loadEngine(s *slot, warm bool) bool {
 	return true
 }
 func (c *Controller) tick(now time.Time) {
+	c.expireWheelNotice(now)
 	if c.state.Mode == Idle {
 		return
 	}
@@ -922,7 +924,7 @@ func (c *Controller) Command(command string, value any) {
 		case "surface", "clear":
 		case "seek", "seekBy":
 			c.noteProgressActivity()
-		case "next", "prev":
+		case "next", "prev", "wheelEpisode":
 			// Arrow-key navigation preserves the current full-menu visibility.
 			c.markChromeActivity()
 		default:
@@ -934,6 +936,25 @@ func (c *Controller) Command(command string, value any) {
 			log.Printf("[native-player] control command=%q paused=%t loading=%t", command, c.state.Paused, c.state.Loading)
 		}
 		switch command {
+		case "wheelEpisode":
+			// Wheel navigation stays within this series, including in the feed.
+			// It must never invoke next-season continuation or feed navigation.
+			if !c.state.Preferences.WheelEpisodes || c.state.Panel != "" || c.state.Mode == Idle || c.current == nil {
+				break
+			}
+			delta := int(number(value))
+			if delta != -1 && delta != 1 {
+				break
+			}
+			n := c.current.number + delta
+			if n < 1 {
+				c.showWheelNotice("已经是第一集")
+			} else if c.state.Book.EpisodeCount > 0 && n > c.state.Book.EpisodeCount {
+				c.showWheelNotice("已经是最后一集")
+			} else {
+				c.state.Notice = ""
+				c.nextEpisode(delta)
+			}
 		case "close":
 			if c.state.Panel != "" {
 				c.state.Panel = ""

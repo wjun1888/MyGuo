@@ -38,10 +38,12 @@ MyGuo 以 MyGo GPU 自绘的原生 UI 作为应用主体：侧栏导航、搜索
 | 内容发现 | 推荐、搜索与搜索建议、筛选、排行榜、新剧日历、演员主页和剧集详情。 |
 | 本地资料库 | 历史、收藏、点赞和预约保存在 SQLite；原生主体通过既有服务直接读写这些真实记录。 |
 | 评论与弹幕 | 剧集评论、回复、时间轴弹幕播放、发送和点赞。 |
-| 播放体验 | 剧集列表、画质选择、进度保存、自动连播和键盘控制。 |
+| 播放体验 | 剧集列表、画质选择、进度保存、自动连播、键盘控制和可选的滚轮切集。 |
 | 媒体管线 | 本地服务代理视频，使用 FFmpeg 解密受保护流，并支持 HTTP Range 请求。 |
 | 本地持久化 | SQLite 以 WAL 模式保存登录凭据、设备身份、资料和用户数据，并支持旧数据自动导入。 |
 | 无 CGO 构建 | Go 运行时和 SQLite 驱动均可在 `CGO_ENABLED=0` 下构建。 |
+
+在播放器的 **设置 → 播放手势** 中可开启「滚轮切换剧集」（默认关闭）。鼠标位于播放画面时，向下滚动切下一集，向上切上一集；触控板双指滚动同样适用。滚动需累计到阈值，每次手势只切一集，切换后有 800ms 冷却。首尾集会给出提示，不循环或跨季；选集、评论、弹幕等面板的滚动保持原有行为。
 
 ## 环境要求
 
@@ -75,7 +77,7 @@ CGO_ENABLED=0 go run github.com/egoist/mygo/cmd/mygo build -skip-dmg
 CGO_ENABLED=0 go run github.com/egoist/mygo/cmd/mygo build -platform darwin/arm64
 ```
 
-MyGo 会生成 `dist/darwin-arm64/myguo-0.1.20-arm64.dmg`，内含 `MyGuo.app` 和 Applications 快捷方式，拖入即可安装。已发布的版本可以从 [Releases](https://github.com/zcyoung2000/MyGuo/releases) 下载。
+MyGo 会生成 `dist/darwin-arm64/myguo-0.1.21-arm64.dmg`，内含 `MyGuo.app` 和 Applications 快捷方式，拖入即可安装。已发布的版本可以从 [Releases](https://github.com/zcyoung2000/MyGuo/releases) 下载。
 
 编译精简应用并直接安装到 `/Applications`：
 
@@ -93,7 +95,7 @@ MyGo 会生成 `dist/darwin-arm64/myguo-0.1.20-arm64.dmg`，内含 `MyGuo.app` �
 go run ./scripts/build-windows.go
 ```
 
-如果 `resources/windows-amd64` 已有精简 FFmpeg 和构建清单，脚本会校验并复用它；否则下载校验固定版本的 Gyan FFmpeg 9.0.2。打包前需安装 NSIS（macOS 执行 `brew install makensis`，Linux 执行 `sudo apt-get install nsis`）。脚本生成 `dist/windows-amd64/myguo-setup-0.1.20-amd64.exe`，运行 EXE 即可安装，支持开始菜单快捷方式和系统设置中的卸载入口。FFmpeg 和许可说明随程序一起安装，无需额外安装。也可以通过 `-ffmpeg-archive /path/to/ffmpeg-9.0.2-essentials_build.zip` 显式使用完整版 FFmpeg，脚本仍会验证校验值。
+如果 `resources/windows-amd64` 已有精简 FFmpeg 和构建清单，脚本会校验并复用它；否则下载校验固定版本的 Gyan FFmpeg 9.0.2。打包前需安装 NSIS（macOS 执行 `brew install makensis`，Linux 执行 `sudo apt-get install nsis`）。脚本生成 `dist/windows-amd64/myguo-setup-0.1.21-amd64.exe`，运行 EXE 即可安装，支持开始菜单快捷方式和系统设置中的卸载入口。FFmpeg 和许可说明随程序一起安装，无需额外安装。也可以通过 `-ffmpeg-archive /path/to/ffmpeg-9.0.2-essentials_build.zip` 显式使用完整版 FFmpeg，脚本仍会验证校验值。
 
 在 macOS/Linux 上重新构建 Windows 精简工具，需要 Zig 0.15.2、Bash、curl、tar、shasum、make 和 Python 3：
 

@@ -199,13 +199,8 @@ func main() {
 			Content:         ui.View(app.Render),
 		})
 		native.SetPictureInPictureHandler(host.PictureInPicture)
-		native.SetScrollGestureHandler(func(payload native.ScrollGesturePayload) {
-			command := "next"
-			if payload.Direction == "up" {
-				command = "prev"
-			}
-			app.MediaCommand(native.MediaCommandPayload{Command: command})
-		})
+		// Wheel navigation belongs to the picture's hit-tested UI handler;
+		// do not also navigate from the window-wide native scroll monitor.
 		win.OnEnterFullScreen(func() { app.SetPlayerFullscreen(true) })
 		win.OnLeaveFullScreen(func() { app.SetPlayerFullscreen(false) })
 		app.SetLibraryGrids(uiapp.NewLibraryGrids())

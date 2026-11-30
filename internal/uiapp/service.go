@@ -165,6 +165,7 @@ type App struct {
 	playerPointer               ui.Point
 	playerPointerScene          uint64
 	playerPointerKnown          bool
+	playerWheel                 playerWheelGesture
 	playerFrameKey              string
 	playerNativeBackdrop        bool
 	playerTransitionBitmap      *ui.Bitmap
