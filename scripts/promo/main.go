@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -27,7 +28,7 @@ const (
 	videoHeight = 1350
 	videoScale  = 2 // Logical DIP canvas: 540 × 675
 	fps         = 30
-	totalFrames = 1160 // ~38.7s
+	totalFrames = 810 // 27.0s
 )
 
 var (
@@ -45,19 +46,40 @@ var (
 )
 
 type slideSpec struct {
-	Tag      string
-	Line1    string
-	Line2    string
-	Accent   ui.Color
-	FileName string
-	Image    ui.ImageSource
+	Tag       string
+	Line1     string
+	Line2     string
+	Line1Size float32
+	Line2Size float32
+	Accent    ui.Color
+	FileName  string
+	Image     ui.ImageSource
 }
 
 type assets struct {
-	Icon   ui.ImageSource
-	Slides []slideSpec
-	Chime  *render.Sound
-	BGM    *render.Sound
+	Version string
+	Icon    ui.ImageSource
+	Slides  []slideSpec
+	Chime   *render.Sound
+	BGM     *render.Sound
+}
+
+func readVersion() string {
+	data, err := os.ReadFile("mygo.json")
+	if err != nil {
+		return "v0.1.20"
+	}
+	var cfg struct {
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil || strings.TrimSpace(cfg.Version) == "" {
+		return "v0.1.20"
+	}
+	v := strings.TrimSpace(cfg.Version)
+	if !strings.HasPrefix(v, "v") {
+		v = "v" + v
+	}
+	return v
 }
 
 func loadImage(path string) (ui.ImageSource, error) {
@@ -76,46 +98,40 @@ func loadAssets(assetsDir, iconPath, audioPath string) (*assets, error) {
 
 	slides := []slideSpec{
 		{
-			Tag:      "多维找剧",
-			Line1:    "可能是东半球最优雅的",
-			Line2:    "Mac 红果客户端",
-			Accent:   warmAmber,
-			FileName: "Snipaste_2026-11-24_17-58-11.png",
+			Tag:       "沉浸氛围",
+			Line1:     "色彩，",
+			Line2:     "随着画面晕开",
+			Line1Size: 34,
+			Line2Size: 36,
+			Accent:    warmAmber,
+			FileName:  "已粘贴 2026-11-29 下午8.13.35.png",
 		},
 		{
-			Tag:      "原生架构",
-			Line1:    "100% Go，",
-			Line2:    "100% Native",
-			Accent:   mintGreen,
-			FileName: "Snipaste_2026-11-24_17-58-18.png",
+			Tag:       "Go 原生 UI",
+			Line1:     "所有的界面，",
+			Line2:     "由 Go 原生绘制",
+			Line1Size: 34,
+			Line2Size: 36,
+			Accent:    skyBlue,
+			FileName:  "已粘贴 2026-11-29 下午8.13.49.png",
 		},
 		{
-			Tag:      "零浏览器",
-			Line1:    "他的背后，",
-			Line2:    "没有浏览器",
-			Accent:   coral,
-			FileName: "Snipaste_2026-11-24_17-58-24.png",
+			Tag:       "原生解码",
+			Line1:     "AVKit 与 Media Foundation",
+			Line2:     "原生硬解，更不烧心",
+			Line1Size: 28,
+			Line2Size: 36,
+			Accent:    crimson,
+			FileName:  "已粘贴 2026-11-29 下午8.15.08.png",
 		},
 		{
-			Tag:      "纯 Go 绘制",
-			Line1:    "所有的界面，",
-			Line2:    "由 Go 绘制",
-			Accent:   skyBlue,
-			FileName: "Snipaste_2026-11-24_17-58-52.png",
-		},
-		{
-			Tag:      "追剧预约",
-			Line1:    "你的短剧，",
-			Line2:    "在 Mac 上原生的播放",
-			Accent:   softPurple,
-			FileName: "Snipaste_2026-11-24_17-58-32.png",
-		},
-		{
-			Tag:      "原生播放",
-			Line1:    "原生的 AVKit，",
-			Line2:    "更不烧心",
-			Accent:   crimson,
-			FileName: "Snipaste_2026-11-24_17-57-34.png",
+			Tag:       "极致轻量",
+			Line1:     "仅 15MB 安装包，",
+			Line2:     "运行内存不到 80MB",
+			Line1Size: 34,
+			Line2Size: 36,
+			Accent:    mintGreen,
+			FileName:  "已粘贴 2026-11-29 下午8.14.35.png",
 		},
 	}
 
@@ -137,10 +153,11 @@ func loadAssets(assetsDir, iconPath, audioPath string) (*assets, error) {
 	}
 
 	return &assets{
-		Icon:   icon,
-		Slides: slides,
-		Chime:  newSoftChime(),
-		BGM:    bgm,
+		Version: readVersion(),
+		Icon:    icon,
+		Slides:  slides,
+		Chime:   newSoftChime(),
+		BGM:     bgm,
 	}, nil
 }
 
@@ -156,7 +173,6 @@ func openAudioAnyFormat(path string) (*render.Sound, error) {
 	return render.DecodeSound(out)
 }
 
-// newSoftChime synthesizes a gentle, subtle low-gain harmonic pluck for scene transitions.
 func newSoftChime() *render.Sound {
 	const rate = 48000
 	pcm := make([]float32, rate/2)
@@ -189,28 +205,29 @@ func promoComposition(a *assets, blurSamples int) render.Composition {
 
 			renderBackdrop(c, f)
 
-			// Intro 1: 可能是东半球最优雅的 Mac 红果客户端
+			// Intro 1: 可能是东半球最优雅的 / Mac · Windows 红果客户端
 			f.Sequence(c, 0, 78, func(sf render.Frame) {
-				renderIntroText(c, sf, a, "可能是东半球最优雅的", "Mac 红果客户端", warmAmber)
+				renderIntroText(c, sf, a, "可能是东半球最优雅的", "Mac · Windows 红果客户端", warmAmber, 34, 34)
 			})
 			// Intro 2: 100% Go，100% Native / 他的背后，没有浏览器
 			f.Sequence(c, 68, 82, func(sf render.Frame) {
-				renderIntroText(c, sf, a, "100% Go，100% Native", "他的背后，没有浏览器", coral)
+				renderIntroText(c, sf, a, "100% Go，100% Native", "他的背后，没有浏览器", coral, 34, 38)
 			})
-			// Brand Reveal: App Icon + MyGuo + 现已发布 + 所有的界面，由 Go 绘制
+			// Brand Reveal: App Icon + MyGuo + 现已发布 <latest version>
 			f.Sequence(c, 140, 88, func(sf render.Frame) {
 				renderBrandReveal(c, sf, a)
 			})
 
-			// Persistent top header across the 6 showcase slides + recap
-			f.Sequence(c, 224, 832, func(sf render.Frame) {
-				renderShowcaseChrome(c, sf, a)
-			})
-
-			// 6 showcase cards (128f each, 12f overlap)
+			// Persistent top header across the 4 showcase slides
 			const slideStart = 224
 			const slideStep = 116
 			const slideDur = 128
+			chromeDur := len(a.Slides)*slideStep + 8
+			f.Sequence(c, slideStart, chromeDur, func(sf render.Frame) {
+				renderShowcaseChrome(c, sf, a, slideStep)
+			})
+
+			// 4 showcase cards
 			for i, slide := range a.Slides {
 				idx := i
 				sl := slide
@@ -220,14 +237,8 @@ func promoComposition(a *assets, blurSamples int) render.Composition {
 				})
 			}
 
-			// Recap checklist card (all 6 core lines)
-			recapStart := slideStart + len(a.Slides)*slideStep - 8
-			f.Sequence(c, recapStart, 130, func(sf render.Frame) {
-				renderRecapCard(c, sf, a)
-			})
-
-			// Outro: Icon + MyGuo + 原生的 AVKit，更不烧心 + GitHub pill
-			outroStart := recapStart + 116
+			// Outro directly after the 4 slides (no 6-item recap card)
+			outroStart := slideStart + len(a.Slides)*slideStep - 6
 			f.Sequence(c, outroStart, 0, func(sf render.Frame) {
 				renderOutro(c, sf, a)
 			})
@@ -260,7 +271,7 @@ func renderBackdrop(c *ui.Context, f render.Frame) {
 	})
 }
 
-func renderIntroText(c *ui.Context, f render.Frame, a *assets, line1, line2 string, accent ui.Color) {
+func renderIntroText(c *ui.Context, f render.Frame, a *assets, line1, line2 string, accent ui.Color, s1, s2 float32) {
 	if a.BGM == nil {
 		f.Audio(a.Chime, render.AudioOptions{Volume: 0.45})
 	}
@@ -270,16 +281,14 @@ func renderIntroText(c *ui.Context, f render.Frame, a *assets, line1, line2 stri
 
 	out := f.Interpolate([]float64{float64(f.Count - 14), float64(f.Count - 1)}, []float64{1, 0})
 	exitY := float32(f.Interpolate([]float64{float64(f.Count - 16), float64(f.Count - 1)}, []float64{0, -18}, render.Interpolation{Easing: ui.EaseIn}))
-
-	// Subtle minimal crimson hairline indicator instead of a music waveform
 	lineW := float32(f.Interpolate([]float64{6, 26}, []float64{0, 64}, render.Interpolation{Easing: ui.EaseOut}))
 
-	ui.Column(c).Fill().AlignItems(ui.Center).Justify(ui.Center).Padding(0, 32).Gap(28).Opacity(float32(out)).Children(func() {
+	ui.Column(c).Fill().AlignItems(ui.Center).Justify(ui.Center).Padding(0, 28).Gap(28).Opacity(float32(out)).Children(func() {
 		ui.Column(c).AlignItems(ui.Center).Gap(10).Translate(0, exitY).Children(func() {
-			ui.Text(c, line1).FontSize(34).FontWeight(800).TextColor(ui.Hex("#ffffff")).TextAlign(ui.Center).
+			ui.Text(c, line1).FontSize(s1).FontWeight(800).TextColor(ui.Hex("#ffffff")).TextAlign(ui.Center).
 				Opacity(float32(min(in1*2, 1))).
 				Translate(0, float32(20*(1-in1)))
-			ui.Text(c, line2).FontSize(38).FontWeight(900).TextColor(accent).TextAlign(ui.Center).
+			ui.Text(c, line2).FontSize(s2).FontWeight(900).TextColor(accent).TextAlign(ui.Center).
 				Opacity(float32(min(in2*2, 1))).
 				Translate(0, float32(22*(1-in2)))
 		})
@@ -314,19 +323,16 @@ func renderBrandReveal(c *ui.Context, f render.Frame, a *assets) {
 				ui.Box(c).Padding(4, 14).Radius(999).Background(crimson).Children(func() {
 					ui.Text(c, "现已发布").FontSize(13).Bold().TextColor(ui.Hex("#ffffff"))
 				})
-				ui.Text(c, "v0.1.0").FontSize(14).TextColor(subtleText)
+				ui.Text(c, a.Version).FontSize(14).TextColor(subtleText)
 			})
-
-			ui.Text(c, "所有的界面，由 Go 绘制").FontSize(18).TextColor(mutedText).
-				Opacity(float32(tagFrame.Interpolate([]float64{4, 20}, []float64{0, 1})))
 		})
 	})
 }
 
-func renderShowcaseChrome(c *ui.Context, f render.Frame, a *assets) {
+func renderShowcaseChrome(c *ui.Context, f render.Frame, a *assets, step int) {
 	in := f.Interpolate([]float64{0, 14}, []float64{0, 1})
 	out := f.Interpolate([]float64{float64(f.Count - 16), float64(f.Count - 1)}, []float64{1, 0})
-	active := min(max(f.Index/116, 0), len(a.Slides)-1)
+	active := min(max(f.Index/step, 0), len(a.Slides)-1)
 
 	ui.Row(c).Absolute().Top(22).Left(26).Right(26).AlignItems(ui.Center).
 		Opacity(float32(min(in, out))).Children(func() {
@@ -365,6 +371,9 @@ func renderSlide(c *ui.Context, f render.Frame, a *assets, index, total int, sli
 	cardIn := cardFrame.Spring(ui.Snappy.Spring)
 	kenBurns := float32(f.Interpolate([]float64{0, float64(f.Count - 1)}, []float64{1.0, 1.03}))
 
+	// Match authentic macOS NSWindow corner radius (12–16pt at 1280×820 -> ~5–6 DIP at 492×315)
+	const windowRadius float32 = 6
+
 	ui.Column(c).Fill().Padding(76, 24, 24, 24).Gap(22).Opacity(float32(min(in*2, out))).Children(func() {
 		ui.Column(c).Gap(10).Translate(exitX, float32(16*(1-in))).Children(func() {
 			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
@@ -372,13 +381,13 @@ func renderSlide(c *ui.Context, f render.Frame, a *assets, index, total int, sli
 				ui.Text(c, "——  "+slide.Tag).FontSize(13).TextColor(mutedText)
 			})
 			ui.Column(c).Gap(4).Children(func() {
-				ui.Text(c, slide.Line1).FontSize(34).FontWeight(900).TextColor(ui.Hex("#ffffff"))
-				ui.Text(c, slide.Line2).FontSize(36).FontWeight(900).TextColor(slide.Accent)
+				ui.Text(c, slide.Line1).FontSize(slide.Line1Size).FontWeight(900).TextColor(ui.Hex("#ffffff"))
+				ui.Text(c, slide.Line2).FontSize(slide.Line2Size).FontWeight(900).TextColor(slide.Accent)
 			})
 		})
 
 		ui.Box(c).FillWidth().Grow(1).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
-			ui.Box(c).Width(492).Height(315).Radius(16).Clip().
+			ui.Box(c).Width(492).Height(315).Radius(windowRadius).Clip().
 				Background(cardBg).
 				Border(1, borderLight).
 				Shadow(0, 22, 54, 0, ui.RGBA(0, 0, 0, 0.72)).
@@ -391,58 +400,6 @@ func renderSlide(c *ui.Context, f render.Frame, a *assets, index, total int, sli
 	})
 }
 
-func renderRecapCard(c *ui.Context, f render.Frame, a *assets) {
-	if a.BGM == nil {
-		f.Audio(a.Chime, render.AudioOptions{Volume: 0.45})
-	}
-	rise := f.Spring(ui.Snappy.Spring)
-	out := f.Interpolate([]float64{float64(f.Count - 16), float64(f.Count - 1)}, []float64{1, 0})
-
-	items := []string{
-		"可能是东半球最优雅的 Mac 红果客户端",
-		"100% Go，100% Native",
-		"他的背后，没有浏览器",
-		"所有的界面，由 Go 绘制",
-		"你的短剧，在 Mac 上原生的播放",
-		"原生的 AVKit，更不烧心",
-	}
-
-	ui.Column(c).Fill().AlignItems(ui.Center).Justify(ui.Center).Padding(60, 24, 24, 24).
-		Opacity(float32(min(rise*2, out))).Children(func() {
-		ui.Column(c).Width(460).Padding(24).Gap(16).Radius(22).
-			Background(cardBg).Border(1, borderLight).
-			Shadow(0, 24, 60, 0, ui.RGBA(0, 0, 0, 0.7)).
-			Translate(0, float32(34*(1-rise))).Children(func() {
-			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-				ui.Box(c).Size(28, 28).Radius(7).Clip().Children(func() {
-					ui.Image(c, a.Icon).Fill().Fit(ui.Cover)
-				})
-				ui.Text(c, "MyGuo").FontSize(18).FontWeight(800).TextColor(ui.Hex("#ffffff"))
-				ui.Spacer(c)
-				ui.Text(c, "6 / 6").FontSize(13).TextColor(mutedText)
-			})
-
-			ui.Column(c).Gap(10).Children(func() {
-				for i, line := range items {
-					rf, _ := f.Shift(8 + i*6, 0)
-					s := rf.Spring(ui.Snappy.Spring)
-					rowBg := ui.RGBA(255, 255, 255, 0.03)
-					if i == len(items)-1 {
-						rowBg = ui.RGBA(254, 44, 85, 0.14)
-					}
-					ui.Row(c.Key(fmt.Sprintf("recap-%d", i))).Padding(10, 14).Radius(12).
-						Background(rowBg).AlignItems(ui.Center).Gap(12).
-						Opacity(float32(min(s*2, 1))).Translate(0, float32(14*(1-s))).Children(func() {
-						ui.Text(c, fmt.Sprintf("%02d", i+1)).FontSize(12).Bold().TextColor(crimson)
-						ui.Text(c, line).FontSize(15).FontWeight(700).TextColor(ui.Hex("#ffffff")).Grow(1)
-						ui.Box(c).Size(8, 8).Radius(4).Background(crimson)
-					})
-				}
-			})
-		})
-	})
-}
-
 func renderOutro(c *ui.Context, f render.Frame, a *assets) {
 	if a.BGM == nil {
 		f.Audio(a.Chime, render.AudioOptions{Volume: 0.55})
@@ -451,7 +408,7 @@ func renderOutro(c *ui.Context, f render.Frame, a *assets) {
 	tf, _ := f.Shift(10, 0)
 	textIn := tf.Spring(ui.Snappy.Spring)
 
-	ui.Column(c).Fill().AlignItems(ui.Center).Justify(ui.Center).Gap(20).Children(func() {
+	ui.Column(c).Fill().AlignItems(ui.Center).Justify(ui.Center).Gap(20).Padding(0, 28).Children(func() {
 		scale := float32(0.75 + 0.25*pop)
 		ui.Box(c).Size(128, 128).Radius(28).Clip().
 			Shadow(0, 18, 44, 0, ui.RGBA(0, 0, 0, 0.65)).
@@ -462,8 +419,7 @@ func renderOutro(c *ui.Context, f render.Frame, a *assets) {
 		ui.Column(c).AlignItems(ui.Center).Gap(10).
 			Opacity(float32(min(textIn*2, 1))).Translate(0, float32(18*(1-textIn))).Children(func() {
 			ui.Text(c, "MyGuo").FontSize(46).FontWeight(900).LetterSpacing(-1).TextColor(ui.Hex("#ffffff"))
-			ui.Text(c, "可能是东半球最优雅的 Mac 红果客户端").FontSize(20).TextColor(subtleText)
-			ui.Text(c, "原生的 AVKit，更不烧心").FontSize(18).TextColor(warmAmber)
+			ui.Text(c, "你的短剧，现在在电脑上原生的播放").FontSize(20).TextColor(subtleText).TextAlign(ui.Center)
 		})
 
 		pf, _ := f.Shift(18, 0)
@@ -479,7 +435,6 @@ func renderOutro(c *ui.Context, f render.Frame, a *assets) {
 func main() {
 	home, _ := os.UserHomeDir()
 	defaultAssets := filepath.Join(home, "Desktop", "MyGuo")
-
 	defaultAudio := filepath.Join("tmp_promo", "bgm", "Chill_Wave.mp3")
 	if _, err := os.Stat(defaultAudio); err != nil {
 		defaultAudio = ""
