@@ -1,6 +1,7 @@
 package playback
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -78,6 +79,107 @@ func TestStallRecoveryLeavesPauseSeekAndEndIntact(t *testing.T) {
 			}
 			if c.recoverStall(s, status, time.Now()) || len(e.loads) != 1 || e.plays != 0 {
 				t.Fatal("intentional pause/seek/end/start triggered recovery")
+			}
+		})
+	}
+}
+
+func TestOutputChangeReloadsCurrentSourceAndPreservesClockAndIntent(t *testing.T) {
+	for _, paused := range []bool{false, true} {
+		t.Run(map[bool]string{false: "playing", true: "paused"}[paused], func(t *testing.T) {
+			c, _ := newControllerTest(t, &testBackend{})
+			c.Play("series", 1, 0, 1)
+			state := waitSource(t, c, "series", 1)
+			e := state.Engine.(*testEngine)
+			if paused {
+				c.Command("pause", nil)
+				eventually(t, func() bool { return c.Snapshot().Paused })
+			}
+
+			const position = 42.75
+			e.mu.Lock()
+			e.status.Position = position
+			url := e.url
+			e.mu.Unlock()
+			eventually(t, func() bool { return c.Snapshot().Status.Position == position })
+
+			// Resume and display topology notifications can describe the same OS
+			// transition. They should cause only one rebuild within the cooldown.
+			c.RecoverAfterOutputChange()
+			c.RecoverAfterOutputChange()
+			barrier(t, c)
+
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			if len(e.loads) != 2 || e.loads[1] != url {
+				t.Fatalf("loads = %v, want initial source plus one reload of %q", e.loads, url)
+			}
+			if got := e.seeks[len(e.seeks)-1]; got != position {
+				t.Fatalf("reloaded position = %.2f, want %.2f", got, position)
+			}
+			if e.status.Playing == paused || c.Snapshot().Paused != paused {
+				t.Fatalf("playback intent changed: engine playing=%t controller paused=%t", e.status.Playing, c.Snapshot().Paused)
+			}
+		})
+	}
+}
+
+type snapshotTrapEngine struct {
+	url     string
+	loads   []string
+	seeks   []float64
+	playing bool
+}
+
+func (e *snapshotTrapEngine) NativeView() uintptr  { return 0 }
+func (e *snapshotTrapEngine) CaptureFrame() []byte { return nil }
+func (e *snapshotTrapEngine) Load(url string) error {
+	e.url = url
+	e.loads = append(e.loads, url)
+	return nil
+}
+func (e *snapshotTrapEngine) Play()                                    { e.playing = true }
+func (e *snapshotTrapEngine) Pause()                                   { e.playing = false }
+func (e *snapshotTrapEngine) Seek(position float64)                    { e.seeks = append(e.seeks, position) }
+func (e *snapshotTrapEngine) Configure(float64, float64, bool, string) {}
+func (e *snapshotTrapEngine) Preroll()                                 {}
+func (e *snapshotTrapEngine) Snapshot() avkit.Status {
+	panic("output recovery queried the wedged engine")
+}
+func (e *snapshotTrapEngine) Close() error                                 { return nil }
+func (e *snapshotTrapEngine) TogglePictureInPicture(context.Context) error { return nil }
+
+func TestOutputRecoveryUsesCachedClockWithoutSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		position    float64
+		seekPending bool
+		seekTarget  float64
+		want        float64
+	}{
+		{name: "clamp cached position", position: 85, want: 60},
+		{name: "prefer pending seek", position: 85, seekPending: true, seekTarget: 25, want: 25},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := &snapshotTrapEngine{}
+			s := &slot{
+				engine: engine, first: true, sourceURL: "active-source",
+				dto:         &ipc.PlaybackDTO{DurationSec: 60},
+				seekPending: tc.seekPending, seekTarget: tc.seekTarget,
+			}
+			c := &Controller{current: s, state: State{
+				Mode: Series, Status: avkit.Status{Position: tc.position, Duration: 45},
+				Preferences: Preferences{Rate: 1, Volume: 1},
+			}}
+			c.recoverAfterOutputChange(time.Now())
+			if len(engine.loads) != 1 || engine.loads[0] != "active-source" {
+				t.Fatalf("loads = %v, want one reload of active-source", engine.loads)
+			}
+			if len(engine.seeks) != 1 || engine.seeks[0] != tc.want {
+				t.Fatalf("seeks = %v, want [%v]", engine.seeks, tc.want)
+			}
+			if !engine.playing || c.state.Status.Position != tc.want || c.state.Status.Duration != 60 {
+				t.Fatalf("recovered state position=%v duration=%v playing=%t", c.state.Status.Position, c.state.Status.Duration, engine.playing)
 			}
 		})
 	}

@@ -1,11 +1,14 @@
 package main
 
 import (
+	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -28,6 +31,23 @@ import (
 
 var initialView = "recommend"
 var mainWindowTitle = "MyGuo"
+
+func logWindowsPlaybackEvent(event string, fullscreen, displayLeaseRequested bool, state playback.State, displays []mygo.Display) {
+	layout := make([]string, 0, len(displays))
+	for _, display := range displays {
+		bounds := display.Bounds
+		layout = append(layout, fmt.Sprintf("%d,%d:%dx%d@%.2f", bounds.X, bounds.Y, bounds.Width, bounds.Height, display.ScaleFactor))
+	}
+	snapshotAge := int64(-1)
+	if !state.Updated.IsZero() {
+		snapshotAge = time.Since(state.Updated).Milliseconds()
+	}
+	failed := state.Error != "" || state.Status.Error != ""
+	log.Printf("[display-wake] event=%s fullscreen=%t displayLeaseRequested=%t mode=%s playing=%t paused=%t ready=%t displayed=%t buffering=%t failed=%t positionSec=%.3f snapshotAgeMs=%d displayCount=%d displays=%q",
+		event, fullscreen, displayLeaseRequested, state.Mode, state.Status.Playing, state.Paused,
+		state.Status.Ready, state.Status.Displayed, state.Status.Buffering,
+		failed, state.Status.Position, snapshotAge, len(displays), strings.Join(layout, ";"))
+}
 
 func main() {
 	started := time.Now()
@@ -201,8 +221,46 @@ func main() {
 		native.SetPictureInPictureHandler(host.PictureInPicture)
 		// Wheel navigation belongs to the picture's hit-tested UI handler;
 		// do not also navigate from the window-wide native scroll monitor.
-		win.OnEnterFullScreen(func() { app.SetPlayerFullscreen(true) })
-		win.OnLeaveFullScreen(func() { app.SetPlayerFullscreen(false) })
+		var playerFullscreen atomic.Bool
+		var fullscreenDisplayLease atomic.Bool
+		var displays []mygo.Display
+		if runtime.GOOS == "windows" {
+			displays = mygo.Screen.Displays()
+		}
+		recordEvent := func(event string) {
+			if runtime.GOOS == "windows" {
+				logWindowsPlaybackEvent(event, playerFullscreen.Load(), fullscreenDisplayLease.Load(), controller.Snapshot(), displays)
+			}
+		}
+		if runtime.GOOS == "windows" {
+			recordEvent("window-ready")
+			mygo.Screen.OnDisplaysChanged(func() {
+				displays = mygo.Screen.Displays()
+				recordEvent("display-change")
+				controller.RecoverAfterOutputChange()
+			})
+			mygo.Power.OnSuspend(func() { recordEvent("system-suspend") })
+			mygo.Power.OnResume(func() {
+				recordEvent("system-resume")
+				controller.RecoverAfterOutputChange()
+			})
+			mygo.Power.OnLockScreen(func() { recordEvent("session-lock") })
+			mygo.Power.OnUnlockScreen(func() { recordEvent("session-unlock") })
+		}
+		win.OnEnterFullScreen(func() {
+			playerFullscreen.Store(true)
+			native.SetFullscreenDisplayAwake(true)
+			fullscreenDisplayLease.Store(runtime.GOOS == "windows")
+			app.SetPlayerFullscreen(true)
+			recordEvent("fullscreen-enter")
+		})
+		win.OnLeaveFullScreen(func() {
+			playerFullscreen.Store(false)
+			native.SetFullscreenDisplayAwake(false)
+			fullscreenDisplayLease.Store(false)
+			app.SetPlayerFullscreen(false)
+			recordEvent("fullscreen-exit")
+		})
 		app.SetLibraryGrids(uiapp.NewLibraryGrids())
 		app.SetInvalidator(win.Invalidate)
 		native.SetMediaCommandHandler(app.MediaCommand)
@@ -237,7 +295,11 @@ func main() {
 				app.FlushPreferences()
 			},
 		})
-		win.OnClosed(native.Cleanup)
+		win.OnClosed(func() {
+			native.SetFullscreenDisplayAwake(false)
+			fullscreenDisplayLease.Store(false)
+			native.Cleanup()
+		})
 	})
 
 	if err := mygo.App.Run(); err != nil {
