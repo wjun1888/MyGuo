@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -169,7 +170,7 @@ func readResponse(response *Response) ([]byte, error) {
 		return nil, ErrAuthenticationRequired
 	}
 	if response.StatusCode == 429 {
-		return nil, ErrRateLimited
+		return nil, &APIError{HTTPStatus: response.StatusCode, RetryAfter: retryAfterHeader(response.Headers)}
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return nil, &APIError{HTTPStatus: response.StatusCode}
@@ -189,6 +190,27 @@ func readResponse(response *Response) ([]byte, error) {
 		return nil, &CodeError{Code: status, Kind: protocol.KindDeviceRejected}
 	}
 	return body, nil
+}
+
+func retryAfterHeader(headers map[string]string) time.Duration {
+	for key, value := range headers {
+		if !strings.EqualFold(key, "Retry-After") {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if seconds, err := strconv.ParseInt(value, 10, 64); err == nil && seconds >= 0 {
+			maxSeconds := int64((1<<63 - 1) / int64(time.Second))
+			if seconds > maxSeconds {
+				return time.Duration(1<<63 - 1)
+			}
+			return time.Duration(seconds) * time.Second
+		}
+		if retryAt, err := http.ParseTime(value); err == nil {
+			return max(0, time.Until(retryAt))
+		}
+		return 0
+	}
+	return 0
 }
 
 func (c *Client) ensureSearchGuest(ctx context.Context) (*DeviceProfile, error) {

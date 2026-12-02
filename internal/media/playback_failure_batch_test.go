@@ -99,11 +99,11 @@ func TestModelLookaheadSharesFailedFlightCacheAndCooldown(t *testing.T) {
 	if err := <-foregroundDone; !errors.Is(err, hgapi.ErrRateLimited) {
 		t.Fatalf("foreground did not share batch failure: %v", err)
 	}
-	if batchCalls.Load() != 1 || foregroundCalls.Load() != 0 || ms.pbConsecutiveFailures != 2 {
+	if batchCalls.Load() != 1 || foregroundCalls.Load() != 0 || ms.pbConsecutiveFailures != 1 {
 		t.Fatalf("batch/foreground/streak = %d/%d/%d", batchCalls.Load(), foregroundCalls.Load(), ms.pbConsecutiveFailures)
 	}
 	ms.loadPlaybackModels(context.Background(), episodes)
-	if batchCalls.Load() != 1 || ms.pbConsecutiveFailures != 2 {
+	if batchCalls.Load() != 1 || ms.pbConsecutiveFailures != 1 {
 		t.Fatal("lookahead bypassed its failure cache")
 	}
 	ms.pbCooldownUntil = time.Now().Add(time.Minute)
@@ -117,7 +117,37 @@ func TestModelLookaheadSharesFailedFlightCacheAndCooldown(t *testing.T) {
 		expirePlaybackFailure(ms, episode.ID)
 	}
 	ms.loadPlaybackModels(context.Background(), episodes)
-	if batchCalls.Load() != 2 || ms.pbConsecutiveFailures != 4 {
+	if batchCalls.Load() != 2 || ms.pbConsecutiveFailures != 2 {
 		t.Fatalf("lookahead did not reload expired failure: %d/%d", batchCalls.Load(), ms.pbConsecutiveFailures)
+	}
+}
+
+func TestPartialModelBatchCountsMissingIDsOnceAndSharesRetryDeadline(t *testing.T) {
+	episodes := []model.Episode{{ID: "good"}, {ID: "missing-1"}, {ID: "missing-2"}}
+	loads := make(map[string]*playbackLoad, len(episodes))
+	ms := &MediaServer{pbLoads: make(map[string]*playbackLoad, len(episodes))}
+	for _, episode := range episodes {
+		load := &playbackLoad{done: make(chan struct{}), owner: context.Background()}
+		loads[episode.ID] = load
+		ms.pbLoads[episode.ID] = load
+	}
+	ms.finishPlaybackBatch(context.Background(), episodes, loads, map[string]*model.Playback{
+		"good": playbackResult("good").Playback,
+	}, nil)
+
+	if ms.pbConsecutiveFailures != 1 {
+		t.Fatalf("one partial batch counted as %d failures", ms.pbConsecutiveFailures)
+	}
+	first, second := ms.pbCache["missing-1"], ms.pbCache["missing-2"]
+	if !errors.Is(first.err, hgapi.ErrAnonymousLimited) || !errors.Is(second.err, hgapi.ErrAnonymousLimited) {
+		t.Fatalf("missing IDs lost their failure cause: %v / %v", first.err, second.err)
+	}
+	firstRetry, firstOK := first.err.(*playbackRetryError)
+	secondRetry, secondOK := second.err.(*playbackRetryError)
+	if !firstOK || !secondOK || !firstRetry.until.Equal(secondRetry.until) || !first.expiresAt.Equal(second.expiresAt) {
+		t.Fatalf("missing IDs did not share one retry deadline: %+v / %+v", first, second)
+	}
+	if ms.pbCache["good"].pb == nil || ms.pbCache["good"].err != nil {
+		t.Fatal("successful model from the partial batch was not cached")
 	}
 }

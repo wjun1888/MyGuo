@@ -237,6 +237,52 @@ func TestManualPlaybackRetryInvalidatesEpisodeAndResetsCooldownOnce(t *testing.T
 	}
 }
 
+func TestManualPlaybackRetryCannotBypassServerRetryAfter(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		retryAfter    time.Duration
+		minimumRemain time.Duration
+	}{
+		{name: "server hint", retryAfter: time.Minute, minimumRemain: 55 * time.Second},
+		{name: "missing header", minimumRemain: playbackFailureCooldown - time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			r := &retryingPlaybackResolver{PlaybackResolver: fakePlaybackResolver{func(context.Context, string) (*playbackResolveResult, error) {
+				calls.Add(1)
+				return nil, &hgapi.APIError{HTTPStatus: 429, RetryAfter: tc.retryAfter}
+			}}}
+			ms := &MediaServer{playbackResolver: r}
+			_, err := ms.resolvePlayback(context.Background(), "episode")
+			if !errors.Is(err, hgapi.ErrRateLimited) {
+				t.Fatalf("initial response lost rate-limit cause: %v", err)
+			}
+			if remaining := time.Until(ms.pbServerRetryUntil); remaining < tc.minimumRemain {
+				t.Fatalf("server retry deadline = %v, want at least %v", remaining, tc.minimumRemain)
+			}
+			cooldown := ms.pbCooldownUntil
+
+			ms.ClearPlaybackCache()
+			ms.RetryPlaybackNow("episode")
+			if !ms.pbCooldownUntil.Equal(cooldown) || !ms.pbServerRetryUntil.Equal(cooldown) {
+				t.Fatalf("cache clear or manual retry dropped server deadline: cooldown=%v server=%v", ms.pbCooldownUntil, ms.pbServerRetryUntil)
+			}
+			ctx := WithPlaybackRetry(context.Background())
+			_, retryErr := ms.resolvePlayback(ctx, "episode")
+			if !errors.Is(retryErr, hgapi.ErrRateLimited) || calls.Load() != 1 {
+				t.Fatalf("manual retry bypassed server limit: calls=%d err=%v", calls.Load(), retryErr)
+			}
+			if len(r.retries) != 0 {
+				t.Fatalf("manual retry invalidated the resolver token/cache: %v", r.retries)
+			}
+			var delayed interface{ PlaybackRetryAfter() time.Duration }
+			if !errors.As(retryErr, &delayed) || delayed.PlaybackRetryAfter() < tc.minimumRemain {
+				t.Fatalf("manual retry lost server deadline: %v", retryErr)
+			}
+		})
+	}
+}
+
 func TestManualRetryDetachedFlightCannotOverwriteFreshFlight(t *testing.T) {
 	for _, oldErr := range []error{nil, hgapi.ErrTransport} {
 		t.Run(fmt.Sprint(oldErr), func(t *testing.T) {

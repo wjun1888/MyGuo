@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/http"
 	"sync"
 	"time"
 
@@ -61,9 +62,9 @@ func playbackFailureRecoverable(err error) bool {
 }
 
 // Lookahead shares foreground flights and both cache outcomes. A batch only
-// requests uncached, unowned episodes; its failures count per actual episode
-// load, exactly as foreground loads do. Publication stays in finishPlaybackLoad
-// so an invalidated batch cannot restore a stale model via a later callback.
+// requests uncached, unowned episodes. If one upstream request fails, it is
+// counted once while the error is cached for each requested ID. Publication
+// stays in finishPlaybackLoad so stale batches cannot restore invalidated data.
 func (ms *MediaServer) loadPlaybackModels(ctx context.Context, episodes []model.Episode) {
 	ms.pbLoadMu.Lock()
 	if ctx.Err() != nil || time.Now().Before(ms.pbCooldownUntil) {
@@ -97,14 +98,50 @@ func (ms *MediaServer) loadPlaybackModels(ctx context.Context, episodes []model.
 		return
 	}
 	playbacks, err := ms.multiModel.fetch(ctx, requested)
-	for _, episode := range requested {
-		pb, loadErr := playbacks[episode.ID], err
+	ms.finishPlaybackBatch(ctx, requested, loads, playbacks, err)
+}
+
+type playbackBatchOutcome struct {
+	episode model.Episode
+	load    *playbackLoad
+	pb      *model.Playback
+	err     error
+}
+
+func (ms *MediaServer) finishPlaybackBatch(ctx context.Context, episodes []model.Episode, loads map[string]*playbackLoad, playbacks map[string]*model.Playback, fetchErr error) {
+	outcomes := make([]playbackBatchOutcome, 0, len(episodes))
+	sharedFailure := fetchErr != nil
+	for _, episode := range episodes {
+		pb, loadErr := playbacks[episode.ID], fetchErr
 		if ctx.Err() != nil {
 			pb, loadErr = nil, ctx.Err()
 		} else if loadErr == nil && pb == nil {
 			loadErr = hgapi.ErrAnonymousLimited
+			sharedFailure = true
 		}
-		ms.finishPlaybackLoad(episode.ID, loads[episode.ID], pb, loadErr)
+		outcomes = append(outcomes, playbackBatchOutcome{episode: episode, load: loads[episode.ID], pb: pb, err: loadErr})
+	}
+	// Publish successful entries first so failures from a partial batch form
+	// one consecutive request failure even when multiple IDs are absent.
+	for _, outcome := range outcomes {
+		if outcome.err == nil && outcome.pb != nil {
+			ms.finishPlaybackLoad(outcome.episode.ID, outcome.load, outcome.pb, nil)
+		}
+	}
+	failureCounted := false
+	var sharedRetryUntil time.Time
+	for _, outcome := range outcomes {
+		if outcome.err == nil && outcome.pb != nil {
+			continue
+		}
+		countFailure := !sharedFailure || !failureCounted
+		var retryUntil *time.Time
+		if sharedFailure {
+			retryUntil = &sharedRetryUntil
+		}
+		if ms.finishPlaybackLoadWithPolicy(outcome.episode.ID, outcome.load, nil, outcome.err, countFailure, retryUntil) {
+			failureCounted = true
+		}
 	}
 }
 
@@ -113,17 +150,34 @@ func (ms *MediaServer) loadPlaybackModels(ctx context.Context, episodes []model.
 // counter (our policy); a triggered cooldown keeps its original deadline.
 func (ms *MediaServer) rememberPlaybackFailure(episodeID string, cause error) error {
 	now := time.Now()
-	err := &playbackRetryError{cause: cause, until: now.Add(playbackFailureTTL)}
-	expiresAt := err.until
+	retryAt := now.Add(max(playbackFailureTTL, hgapi.RetryAfter(cause, playbackFailureTTL)))
 	ms.pbConsecutiveFailures++
 	if ms.pbConsecutiveFailures >= playbackFailureThreshold {
 		ms.pbConsecutiveFailures = 0
 		ms.pbCooldownUntil = now.Add(playbackFailureCooldown)
 	}
+	var api *hgapi.APIError
+	if errors.As(cause, &api) && api.HTTPStatus == http.StatusTooManyRequests {
+		serverRetryAt := now.Add(max(playbackFailureCooldown, api.RetryAfter))
+		ms.pbServerRetryUntil = maxTime(ms.pbServerRetryUntil, serverRetryAt)
+		ms.pbCooldownUntil = maxTime(ms.pbCooldownUntil, ms.pbServerRetryUntil)
+	}
+	retry := &playbackRetryError{cause: cause, until: maxTime(retryAt, ms.pbCooldownUntil)}
 	ms.pbCacheMu.Lock()
-	ms.rememberPlaybackCacheLocked(episodeID, playbackCacheItem{err: err, expiresAt: expiresAt})
+	ms.rememberPlaybackCacheLocked(episodeID, playbackCacheItem{err: retry, expiresAt: retry.until})
 	ms.pbCacheMu.Unlock()
-	return &playbackRetryError{cause: cause, until: maxTime(err.until, ms.pbCooldownUntil)}
+	return retry
+}
+
+func (ms *MediaServer) cachePlaybackFailure(episodeID string, cause error, retryUntil time.Time) error {
+	if retryUntil.IsZero() {
+		retryUntil = time.Now().Add(max(playbackFailureTTL, hgapi.RetryAfter(cause, playbackFailureTTL)))
+	}
+	retry := &playbackRetryError{cause: cause, until: retryUntil}
+	ms.pbCacheMu.Lock()
+	ms.rememberPlaybackCacheLocked(episodeID, playbackCacheItem{err: retry, expiresAt: retryUntil})
+	ms.pbCacheMu.Unlock()
+	return retry
 }
 
 func maxTime(a, b time.Time) time.Time {
@@ -136,7 +190,7 @@ func maxTime(a, b time.Time) time.Time {
 func (ms *MediaServer) cachedPlaybackError(err error) error {
 	if retry, ok := err.(*playbackRetryError); ok {
 		ms.pbLoadMu.Lock()
-		until := maxTime(retry.until, ms.pbCooldownUntil)
+		until := maxTime(maxTime(retry.until, ms.pbCooldownUntil), ms.pbServerRetryUntil)
 		ms.pbLoadMu.Unlock()
 		return &playbackRetryError{cause: retry.cause, until: until}
 	}
@@ -165,6 +219,20 @@ func (ms *MediaServer) applyPlaybackRetry(ctx context.Context, episodeID string)
 // result; stale completions cannot undo the retry. Complete media files and
 // unrelated media model entries remain reusable.
 func (ms *MediaServer) RetryPlaybackNow(episodeID string) {
+	ms.pbLoadMu.Lock()
+	if time.Now().Before(ms.pbServerRetryUntil) {
+		ms.pbLoadMu.Unlock()
+		return
+	}
+	delete(ms.pbLoads, episodeID)
+	ms.pbCacheMu.Lock()
+	delete(ms.pbCache, episodeID)
+	ms.pbCacheMu.Unlock()
+	ms.pbConsecutiveFailures = 0
+	ms.pbCooldownUntil = time.Time{}
+	ms.pbServerRetryUntil = time.Time{}
+	ms.pbLoadMu.Unlock()
+
 	resolver := ms.playbackResolver
 	if resolver == nil && ms.client != nil {
 		resolver = newNativeFallbackPlaybackResolver(ms.client, nil)
@@ -172,12 +240,4 @@ func (ms *MediaServer) RetryPlaybackNow(episodeID string) {
 	if retry, ok := resolver.(interface{ RetryPlaybackNow(string) }); ok {
 		retry.RetryPlaybackNow(episodeID)
 	}
-	ms.pbLoadMu.Lock()
-	defer ms.pbLoadMu.Unlock()
-	delete(ms.pbLoads, episodeID)
-	ms.pbCacheMu.Lock()
-	delete(ms.pbCache, episodeID)
-	ms.pbCacheMu.Unlock()
-	ms.pbConsecutiveFailures = 0
-	ms.pbCooldownUntil = time.Time{}
 }

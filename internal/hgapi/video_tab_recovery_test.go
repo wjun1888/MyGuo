@@ -3,6 +3,7 @@ package hgapi
 import (
 	"context"
 	"errors"
+	"net/http"
 	"net/url"
 	"reflect"
 	"strconv"
@@ -261,5 +262,23 @@ func TestPlaybackHostFailureDoesNotDiscardAnotherHostsValidModel(t *testing.T) {
 				t.Fatalf("a fast host failure canceled the valid response: %v", err)
 			}
 		})
+	}
+}
+
+func TestPlaybackHostRateLimitStopsFallbackRequests(t *testing.T) {
+	const id = "7100000000000201"
+	var requests atomic.Int32
+	c := nativeTestClient(t, testTransport{call: func(r *Request) (*Response, error) {
+		requests.Add(1)
+		return &Response{StatusCode: http.StatusTooManyRequests}, nil
+	}})
+	c.apiOrigin = "https://" + upstream.DefaultPlaybackHosts[0]
+	body, _ := PlaybackBody([]string{id}, 1004)
+	_, err := c.racePlaybackHosts(context.Background(), &DeviceProfile{DeviceID: "7100000000000001", InstallID: "7100000000000002"}, []string{id}, body, sign.Full, false, "")
+	if !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("rate-limit cause was lost: %v", err)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("rate limited host triggered %d requests; want only the first request", got)
 	}
 }

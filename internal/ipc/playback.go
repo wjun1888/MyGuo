@@ -237,8 +237,6 @@ func (s *HongguoService) PlayEpisode(ctx context.Context, seriesID, episodeID st
 			eps = page
 		}
 	}
-	s.media.PrefetchNextPlaybackModels(media.NextEpisodes(pageItems(eps), episodeNum))
-
 	if episodeID == "" {
 		return nil, fmt.Errorf("failed to resolve episode ID for %s", seriesID)
 	}
@@ -266,7 +264,7 @@ func (s *HongguoService) PlayEpisode(ctx context.Context, seriesID, episodeID st
 			// and full-file transport use this same model resolver; returning
 			// their URLs cannot repair denied access and repeats the requests.
 			if !s.media.HasCachedHLS(episodeID, quality) {
-				if errors.Is(err, hgapi.ErrAnonymousLimited) || errors.Is(err, hgapi.ErrRateLimited) {
+				if errors.Is(err, hgapi.ErrRateLimited) {
 					return nil, fmt.Errorf("%w: %w", ErrPlaybackAccessLimited, err)
 				}
 				return nil, fmt.Errorf("获取播放信息失败: %w", err)
@@ -281,6 +279,9 @@ func (s *HongguoService) PlayEpisode(ctx context.Context, seriesID, episodeID st
 			qualityInfo = info
 		}
 	}
+	// Resolve the foreground episode before starting speculative lookahead so
+	// it cannot add avoidable request contention to initial playback startup.
+	s.media.PrefetchNextPlaybackModels(media.NextEpisodes(pageItems(eps), episodeNum))
 	_ = s.store.RememberEpisode(seriesID, episodeID, episodeNum, qualityInfo.Selected)
 	log.Printf("[feed-playback] series=%q phase=quality-resolved elapsedMs=%d phaseMs=%d", seriesID, time.Since(started).Milliseconds(), time.Since(resolvedAt).Milliseconds())
 	phase = "local-state"

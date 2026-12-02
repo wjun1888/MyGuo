@@ -57,6 +57,8 @@ var (
 type APIError struct {
 	// HTTPStatus 是响应状态码。
 	HTTPStatus int
+	// RetryAfter 是限流响应要求等待的时间；没有有效 Retry-After 时为零。
+	RetryAfter time.Duration
 	// Code 是失败所带的服务端错误码；若只是普通 HTTP 失败，客户端将其留空。
 	Code    string
 	Message string
@@ -165,6 +167,10 @@ func Retryable(err error) bool {
 // 限流响应的消息里可能带有服务端自己的封禁窗口（SvrBanApiModel）；
 // 否则使用调用方给的默认值。
 func RetryAfter(err error, fallback time.Duration) time.Duration {
+	var api *APIError
+	if errors.As(err, &api) && api.RetryAfter > 0 {
+		return api.RetryAfter
+	}
 	var code *CodeError
 	if errors.As(err, &code) {
 		if minWait, maxWait, ok := protocol.BanWindow(code.Message); ok {

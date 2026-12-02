@@ -102,6 +102,7 @@ type MediaServer struct {
 	pbLoads                  map[string]*playbackLoad
 	pbConsecutiveFailures    int
 	pbCooldownUntil          time.Time
+	pbServerRetryUntil       time.Time
 	multiModel               *MultiVideoModelBatcher
 	prefetchQ                chan PrefetchTask
 	prefetchMu               sync.Mutex
@@ -388,7 +389,14 @@ func (ms *MediaServer) primaryResolverForSparePool(ctx context.Context, episodeI
 }
 
 func (ms *MediaServer) finishPlaybackLoad(episodeID string, load *playbackLoad, pb *model.Playback, err error) {
+	ms.finishPlaybackLoadWithPolicy(episodeID, load, pb, err, true, nil)
+}
+
+// finishPlaybackLoadWithPolicy shares one failed batch request across episode
+// caches while counting the upstream request only once.
+func (ms *MediaServer) finishPlaybackLoadWithPolicy(episodeID string, load *playbackLoad, pb *model.Playback, err error, countFailure bool, sharedRetryUntil *time.Time) bool {
 	ms.pbLoadMu.Lock()
+	failureCounted := false
 	// Retry/account invalidation detaches the old flight. Its waiters still get
 	// a result, but it cannot repopulate the cache or remove a newer flight.
 	if ms.pbLoads[episodeID] == load {
@@ -398,13 +406,28 @@ func (ms *MediaServer) finishPlaybackLoad(episodeID string, load *playbackLoad, 
 			ms.rememberPlaybackLocked(episodeID, pb)
 			ms.pbCacheMu.Unlock()
 		} else if playbackFailureRecoverable(err) {
-			err = ms.rememberPlaybackFailure(episodeID, err)
+			if countFailure {
+				err = ms.rememberPlaybackFailure(episodeID, err)
+				failureCounted = true
+				if sharedRetryUntil != nil {
+					if retry, ok := err.(*playbackRetryError); ok {
+						*sharedRetryUntil = retry.until
+					}
+				}
+			} else {
+				var until time.Time
+				if sharedRetryUntil != nil {
+					until = *sharedRetryUntil
+				}
+				err = ms.cachePlaybackFailure(episodeID, err, until)
+			}
 		}
 		delete(ms.pbLoads, episodeID)
 	}
 	load.result = playbackLoadResult{pb: pb, err: err}
 	close(load.done)
 	ms.pbLoadMu.Unlock()
+	return failureCounted
 }
 
 func (ms *MediaServer) clearPlaybackCache() {
@@ -412,7 +435,7 @@ func (ms *MediaServer) clearPlaybackCache() {
 	defer ms.pbLoadMu.Unlock()
 	clear(ms.pbLoads)
 	ms.pbConsecutiveFailures = 0
-	ms.pbCooldownUntil = time.Time{}
+	ms.pbCooldownUntil = ms.pbServerRetryUntil
 	ms.pbCacheMu.Lock()
 	clear(ms.pbCache)
 	ms.pbCacheMu.Unlock()

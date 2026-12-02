@@ -326,28 +326,23 @@ func (c *Client) playbackHosts() []string {
 func (c *Client) racePlaybackHosts(ctx context.Context, p *DeviceProfile, ids []string, body []byte, mode sign.Mode, unsigned bool, originOverride string) (map[string]*model.Playback, error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	type result struct {
-		models map[string]*model.Playback
-		err    error
-	}
 	hosts := c.playbackHosts()
 	if originOverride != "" {
 		hosts = []string{strings.TrimRight(originOverride, "/")}
 	}
-	results := make(chan result, len(hosts))
-	for _, host := range hosts {
-		go func(origin string) {
-			request, err := c.playbackRequest(p, body, mode, unsigned, origin)
-			if err != nil {
-				results <- result{err: err}
-				return
-			}
-			raw, _, err := c.send(upstream.WithFixedHost(ctx), request, 1)
-			if err != nil {
-				results <- result{err: err}
-				return
-			}
-			models, err := ParseVideoModels(raw, ids)
+	var failures []error
+	for _, origin := range hosts {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		request, err := c.playbackRequest(p, body, mode, unsigned, origin)
+		if err != nil {
+			return nil, err
+		}
+		raw, _, err := c.send(upstream.WithFixedHost(ctx), request, 1)
+		if err == nil {
+			var models map[string]*model.Playback
+			models, err = ParseVideoModels(raw, ids)
 			if err == nil {
 				for id, pb := range models {
 					models[id], err = c.compatiblePlayback(ctx, pb)
@@ -356,26 +351,17 @@ func (c *Client) racePlaybackHosts(ctx context.Context, p *DeviceProfile, ids []
 					}
 				}
 			}
-			results <- result{models: models, err: err}
-		}(host)
-	}
-	var failures []error
-	for range hosts {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case r := <-results:
-			if r.err == nil && len(r.models) > 0 {
-				return r.models, nil
+			if err == nil && len(models) > 0 {
+				return models, nil
 			}
-			if r.err != nil && playbackRequestTerminal(r.err) {
-				return nil, r.err
-			}
-			if r.err == nil {
-				r.err = ErrAnonymousLimited
-			}
-			failures = append(failures, r.err)
 		}
+		if err != nil && playbackRequestTerminal(err) {
+			return nil, err
+		}
+		if err == nil {
+			err = ErrAnonymousLimited
+		}
+		failures = append(failures, err)
 	}
 	return nil, errors.Join(failures...)
 }
