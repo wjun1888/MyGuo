@@ -204,6 +204,7 @@ type Controller struct {
 	account                           string
 	sequence                          uint64
 	lastSave, lastSystem, lastPreload time.Time
+	lastOutputRecovery                time.Time
 	chromeActivity                    time.Time
 	preloadVersion                    int64
 	preloadLoading                    bool
@@ -247,6 +248,82 @@ func New(backend Backend, factory func() (avkit.Player, error), preferencesPath 
 }
 
 func (c *Controller) Snapshot() State { c.mu.RLock(); defer c.mu.RUnlock(); return c.visible }
+
+// RecoverAfterOutputChange rebuilds the active native video after Windows
+// reports a system resume or display topology change. The actor serializes the
+// rebuild with normal playback commands; it cannot recover a blocked UI loop.
+func (c *Controller) RecoverAfterOutputChange() {
+	c.post(func() { c.recoverAfterOutputChange(time.Now()) })
+}
+
+const outputRecoveryCooldown = 2 * time.Second
+
+func (c *Controller) recoverAfterOutputChange(now time.Time) {
+	s := c.current
+	if c.state.Mode == Idle || s == nil || s.engine == nil || s.dto == nil ||
+		!s.first || s.sourceURL == "" || c.state.Status.Ended {
+		return
+	}
+	if !c.lastOutputRecovery.IsZero() && now.Sub(c.lastOutputRecovery) < outputRecoveryCooldown {
+		return
+	}
+
+	// Never synchronously query the engine here: its UI-thread dispatch may be
+	// wedged by the very output/device failure this event is meant to recover.
+	// The controller publishes the clock every tick; an outstanding seek is
+	// more authoritative than that last published position.
+	position := c.state.Status.Position
+	if s.seekPending {
+		position = s.seekTarget
+	}
+	if math.IsNaN(position) || math.IsInf(position, 0) || position < 0 {
+		position = 0
+	}
+	duration := c.state.Status.Duration
+	if dtoDuration := float64(s.dto.DurationSec); dtoDuration > duration {
+		duration = dtoDuration
+	}
+	if math.IsNaN(duration) || math.IsInf(duration, 0) || duration < 0 {
+		duration = 0
+	}
+	if duration > 0 && position > duration {
+		position = duration
+	}
+
+	c.lastOutputRecovery = now
+	wasPaused := c.state.Paused
+	url := s.sourceURL
+	if err := s.engine.Load(url); err != nil {
+		s.err = err.Error()
+		c.state.Error = "视频恢复失败，请重试"
+		c.state.Loading = false
+		return
+	}
+
+	s.sourceStarted = now
+	s.first = false
+	s.playStarted = false
+	s.ended = false
+	s.clockAdvanced = time.Time{}
+	s.stallResumed = false
+	s.seekPending = false
+	s.seekTarget = position
+	c.state.Status = avkit.Status{Position: position, Duration: duration, PictureInPicture: c.state.Status.PictureInPicture}
+	c.state.Loading = true
+	c.state.LoadingGrace = false
+	c.state.LoadingSince = time.Time{}
+	c.state.Error = ""
+	if position > 0 {
+		c.seek(s, position)
+	}
+	c.configure(s)
+	if wasPaused {
+		s.engine.Pause()
+	} else {
+		s.engine.Play()
+	}
+}
+
 func (c *Controller) post(f func()) bool {
 	c.workMu.Lock()
 	defer c.workMu.Unlock()

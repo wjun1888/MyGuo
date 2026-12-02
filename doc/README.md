@@ -31,6 +31,7 @@
 - [播放页点击交互](playback/player-interactions-2026-11-14.md)
 - [播放器控件与点击行为](playback/player-controls-2026-11-15.md)
 - [无分集作品与播放首屏修复](playback/player-startup-2026-11-16.md)
+- [Windows 全屏息屏唤醒冻结调查与恢复边界](playback/windows-display-wake-2026-12-02.md)
 
 ## 界面与交互 `ui/`
 

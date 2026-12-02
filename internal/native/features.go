@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -61,8 +62,8 @@ var (
 	feedScrollCapture  atomic.Bool
 	scrollMonitorReady atomic.Bool
 
-	powerMu      sync.Mutex
-	powerRelease func()
+	playbackAwakeLease     awakeLease
+	fullscreenDisplayLease awakeLease
 
 	nowPlayingMu            sync.Mutex
 	lastNowArgs             UpdateNowPlayingArgs
@@ -85,12 +86,8 @@ func Cleanup() {
 	pictureInPictureHandler = nil
 	nativeStateMu.Unlock()
 	SetScrollGestureHandler(nil)
-	powerMu.Lock()
-	if powerRelease != nil {
-		powerRelease()
-		powerRelease = nil
-	}
-	powerMu.Unlock()
+	playbackAwakeLease.Set(false, nil)
+	fullscreenDisplayLease.Set(false, nil)
 
 	mygo.NowPlaying.Clear()
 }
@@ -347,19 +344,27 @@ func SetPlaybackKeepAwake(active bool) {
 	if !mygo.App.IsReady() {
 		return
 	}
-	powerMu.Lock()
-	defer powerMu.Unlock()
+	playbackAwakeLease.Set(active, func() func() {
+		return mygo.Power.KeepAwake("Hongguo Video Playback", true)
+	})
+}
 
-	if active {
-		if powerRelease == nil {
-			powerRelease = mygo.Power.KeepAwake("Hongguo Video Playback", true)
-		}
-	} else {
-		if powerRelease != nil {
-			powerRelease()
-			powerRelease = nil
-		}
+// SetFullscreenDisplayAwake asks Windows to keep the display on for the
+// lifetime of player fullscreen.
+func SetFullscreenDisplayAwake(active bool) {
+	if !mygo.App.IsReady() {
+		return
 	}
+	if !active {
+		fullscreenDisplayLease.Set(false, nil)
+		return
+	}
+	if runtime.GOOS != "windows" {
+		return
+	}
+	fullscreenDisplayLease.Set(active, func() func() {
+		return mygo.Power.KeepAwake("Hongguo Fullscreen Video", true)
+	})
 }
 
 func ShowConfirmDialog(args ConfirmDialogArgs) (bool, error) {
