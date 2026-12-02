@@ -75,6 +75,9 @@ func TestFFmpegHLSArgsUseCMAFSegments(t *testing.T) {
 			t.Fatalf("HLS args missing %q: %v", required, args)
 		}
 	}
+	if strings.Contains(joined, "-hwaccel") {
+		t.Fatalf("stream-copy path unexpectedly enables hardware decoding: %v", args)
+	}
 }
 
 func TestFFmpegHLSArgsTranscodesHEVCCompatibilityOutput(t *testing.T) {

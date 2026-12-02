@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -224,18 +225,24 @@ func main() {
 		var playerFullscreen atomic.Bool
 		var fullscreenDisplayLease atomic.Bool
 		var displays []mygo.Display
+		var displaysMu sync.RWMutex
 		if runtime.GOOS == "windows" {
 			displays = mygo.Screen.Displays()
 		}
 		recordEvent := func(event string) {
 			if runtime.GOOS == "windows" {
-				logWindowsPlaybackEvent(event, playerFullscreen.Load(), fullscreenDisplayLease.Load(), controller.Snapshot(), displays)
+				displaysMu.RLock()
+				displaySnapshot := append([]mygo.Display(nil), displays...)
+				displaysMu.RUnlock()
+				logWindowsPlaybackEvent(event, playerFullscreen.Load(), fullscreenDisplayLease.Load(), controller.Snapshot(), displaySnapshot)
 			}
 		}
 		if runtime.GOOS == "windows" {
 			recordEvent("window-ready")
 			mygo.Screen.OnDisplaysChanged(func() {
+				displaysMu.Lock()
 				displays = mygo.Screen.Displays()
+				displaysMu.Unlock()
 				recordEvent("display-change")
 				controller.RecoverAfterOutputChange()
 			})

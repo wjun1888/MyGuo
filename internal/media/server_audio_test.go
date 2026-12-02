@@ -32,6 +32,9 @@ func TestFFmpegDownloadArgsKeepsSingleTrack(t *testing.T) {
 	if strings.Contains(joined, "-map") {
 		t.Fatalf("single-track args unexpectedly remapped streams: %q", joined)
 	}
+	if strings.Contains(joined, "-hwaccel") {
+		t.Fatalf("stream-copy path unexpectedly enables hardware decoding: %q", joined)
+	}
 	if strings.Contains(joined, "-t") {
 		t.Fatalf("full download unexpectedly time-limited: %q", joined)
 	}

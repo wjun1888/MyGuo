@@ -101,6 +101,9 @@ func TestFFmpegProgressiveArgsUsesFragmentedMP4(t *testing.T) {
 			t.Fatalf("progressive args missing %q: %v", required, args)
 		}
 	}
+	if strings.Contains(joined, "-hwaccel") {
+		t.Fatalf("stream-copy path unexpectedly enables hardware decoding: %v", args)
+	}
 }
 
 func TestFFmpegProgressiveArgsTranscodesHEVCCompatibilityOutput(t *testing.T) {
